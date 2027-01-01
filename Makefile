@@ -1,6 +1,7 @@
 # Rook: build, run and test the Keep and its user programs.
 #   make          build build/keep.bin
 #   make run      boot it in a QEMU window (serial log in this terminal)
+#   make pair     two of them on a network of their own, in a window each
 #   make test     lints, review checks, and every test in QEMU
 #   make screen   boot headless and save the screen to build/screen.png
 #   make iso      build a bootable GRUB ISO (build/rook.iso) for a real VM
@@ -25,7 +26,7 @@ NEXT     := 99.0.0
 NEXT_DIR := target/next/x86_64-unknown-none/release
 UPDATES  := build/updates
 
-.PHONY: all build user updates ally run test boot-test net-test shell-test text-test iso-test check screen iso run-iso disk clean FORCE
+.PHONY: all build user updates ally run pair test boot-test net-test shell-test text-test iso-test check screen iso run-iso disk clean FORCE
 
 all: build
 
@@ -71,6 +72,20 @@ updates: user
 
 run: build $(DISK)
 	$(QEMU) -kernel $(IMAGE) $(DRIVE) $(NET) -serial stdio
+
+# Two Rooks on a network of their own, each with a new disk. The tower is a
+# later release, so once they are allies, the cottage can update from it.
+PAIR = $(QEMU) -name $(1) -append shell -serial file:build/$(1).log \
+	-drive file=build/$(1).img,format=raw,if=ide \
+	-netdev socket,id=n0,localaddr=127.0.0.1:$(2),udp=127.0.0.1:$(3) \
+	-device ne2k_isa,netdev=n0,mac=52:54:00:12:34:$(4)
+
+pair: build updates
+	$(MKVAULT) build/cottage.img
+	$(MKVAULT) build/tower.img
+	$(call PAIR,cottage,7001,7002,01) -kernel $(IMAGE) & \
+	$(call PAIR,tower,7002,7001,02) -kernel $(UPDATES)/keep.bin & \
+	wait
 
 check:
 	cargo fmt --check

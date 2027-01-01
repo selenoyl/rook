@@ -33,13 +33,15 @@ cryptography, so an attacker has to break both.
 
 ```sh
 make run     # boot it in a QEMU window, with the boot report
+make pair    # two Rooks on one network, in a window each
 make iso     # build build/rook.iso, for a virtual machine or a PC
 ```
 
 The ISO shows the screen above while it starts, and then the shell. In Hyper-V,
 use a **Generation 1** machine. Type `help`, or `crash` to bring the shell down
 and watch the system heal it. Give it a blank disk and it keeps your files, too.
-[More on building and booting →](docs/building.md)
+With `make pair`, type `castle` at both machines to make them allies, and then
+`update` at the cottage. [More on building and booting →](docs/building.md)
 
 ## What is inside
 
@@ -73,9 +75,9 @@ flowchart TB
 | **Writs** | Unforgeable rights, kept by the Keep: to message a task, drive a device, write on the screen, or restart or update another task. Without the Writ, the answer is no. [→](docs/keep.md#writs-and-messages) |
 | **Self-healing** | When a program crashes, the Keep ends only that program, and Michael can start it afresh. [→](docs/keep.md#healing-and-updating) |
 | **Drawbridge** | Private sessions where both ends prove who they are: X25519 + ML-KEM-1024, Ed25519 + ML-DSA-87. [→](docs/security.md#drawbridge-private-proven-sessions) |
-| **The Great Seal** | Raphael runs an update only if enough of the Round Table's seats signed that exact image. If it doesn't work he goes back to the one before, and never below one that did. [→](docs/services.md#raphael-sealed-updates) |
+| **The Great Seal** | Wherever an update came from, Raphael runs it only if enough of the Round Table's seats signed that exact image. If it doesn't work he goes back to the one before, and never below one that did. [→](docs/services.md#raphael-sealed-updates) |
 | **The Vault** | Files on a disk, which outlast a power cut. The driver and the filesystem run in ring 3, and each program reaches only its own part. [→](docs/services.md#the-vault-storage) |
-| **Gabriel and Courier** | A network driver in ring 3, and reliable encrypted delivery between two machines over ordinary Ethernet. [→](docs/services.md#gabriel-on-a-real-wire) |
+| **Allies** | Two people compare six digits, and from then on their Rooks know each other and pass updates on, even over a bad network. To everyone else on it, a Rook says nothing at all. [→](docs/services.md#gabriel-allies-and-nobody-else) |
 
 There are no external crates: the kernel, the drivers and the cryptography are
 all in this repository. `unsafe` is allowed in two places, and
@@ -83,9 +85,9 @@ all in this repository. `unsafe` is allowed in two places, and
 
 ## What is next
 
-1. **Updates that travel.** Raphael finds his updates on the disk today. They
-   should come from another Rook, over Courier.
-2. **More machines.** UEFI, so newer PCs and Hyper-V Generation 2 can boot it.
+1. **More network cards.** So far Rook can drive only an NE2000. QEMU has one,
+   but Hyper-V and today's PCs don't.
+2. **UEFI,** so that newer PCs and Hyper-V Generation 2 can boot it.
 
 ---
 

@@ -12,12 +12,20 @@ the art.
 | --- | --- |
 | `make` | Builds the user programs, then `build/keep.bin` with them embedded |
 | `make run` | Boots it in a QEMU window, with the boot log in your terminal |
+| `make pair` | Boots two Rooks on a network of their own, in a window each |
 | `make test` | Format and clippy checks, the review checks, the host tests, and every test in QEMU |
 | `make iso-test` | The shell test on the ISO, through the BIOS and GRUB |
 | `make screen` | Boots headless and saves the screen to `build/screen.png` |
 | `make iso` | Builds a bootable GRUB ISO, `build/rook.iso`, for a real VM |
 | `make run-iso` | Boots that ISO in QEMU through BIOS + GRUB, not `-kernel` |
 
+## Two Rooks
+
+`make pair` starts two machines, the *cottage* and the *tower*. To make them
+allies, type `castle tower` at the cottage and `castle cottage` at the tower,
+compare the codes, and press `y` at both. The tower runs a later release, made up
+for this, so `update` at the cottage gets it from there. Both start with a new
+disk every time.
 
 ## On a virtual machine or a PC
 
@@ -33,13 +41,18 @@ point a COM port at a named pipe.
 first IDE controller, and type `format` once. Rook writes only to a disk that
 was blank when you did that.
 
+**To castle and update,** it needs a network card that Rook can drive, and so far
+that is only an ISA NE2000 at port 0x300: `-device ne2k_isa` in QEMU. Hyper-V,
+VirtualBox and VMware have none. There, `castle` and `update` say so, and the
+rest works as it does with one.
+
 If the screen stays dark, press Esc as the machine starts and pick *Rook, on a
 plain text screen*. The third entry checks the machine and shows the boot
 report instead of the shell.
 
 The ISO is tested in QEMU, with its standard, Cirrus and VMware display
-adapters. The QEMU commands use `-cpu max`, so that SMEP, SMAP and UMIP are there; on a
-CPU without them, the boot report says the walls are OFF.
+adapters. The QEMU commands use `-cpu max`, so that SMEP, SMAP and UMIP are
+there; on a CPU without them, the boot report says the walls are OFF.
 
 ## On the command line
 
@@ -47,10 +60,9 @@ The Keep reads these words from its kernel command line:
 
 | Word | What it does |
 | --- | --- |
-| *(none)* | Everything: the self-check, the Vault and Gabriel. Needs the disk and the NE2000 network card that `make run` attaches, and stops safely without them |
+| *(none)* | The self-check, with the Vault and Gabriel. Needs the disk and the NE2000 network card that `make run` attaches, and stops safely without them |
 | `shell` | The loading screen and the shell |
 | `console` | The self-check, without a disk or network card |
-| `net=server`, `net=client` | One side of the two-machine network demo |
 | `text` | Use the plain text screen |
 | `selftest` | Leave QEMU with the result when done |
 | `test=NAME` | One of the tests below |
@@ -61,7 +73,8 @@ The Keep reads these words from its kernel command line:
 under a minute.
 
 - **Host tests** cover each library: the official cryptographic vectors, every
-  refusal the protocols must make, and random and corrupted packets.
+  refusal the protocols must make, random and corrupted packets, and a power cut
+  at every moment that matters.
 - **Boot tests** (`tests/boot_test.py`) start the Keep with a command line and
   check its log and how it ended. Four must succeed: the full self-check, the
   console boot, a crashed task the Keep ends, and one Michael heals. Six attack
@@ -76,13 +89,21 @@ under a minute.
 | `taskstack` | Recurse in a kernel task until its stack runs out | The unmapped gap below it faults, and the log names the task |
 | `stray` | Raise interrupt 0x40, which has no gate | The empty IDT entry raises a general protection fault |
 
-- **The network test** (`tests/net_test.py`) puts two Rooks on one wire.
+- **The network test** (`tests/net_test.py`) has Rooks castle and update each
+  other on a network that loses, repeats and delays frames, the same way each time
+  for the same `--seed`. It cuts the power in between. It also plays a stranger,
+  who sends them everything they ever said and must not hear a word, and bad
+  allies, who offer forged and broken releases or leave halfway
+  (`tidings/examples/ally.rs`).
 - **The shell test** (`tests/shell_test.py`) types on the keyboard and reads the
   letters back out of the pixels, in graphics and in text mode. It also checks
   the loading screen pixel for pixel, cuts the power to see that files are
   still there, and makes sure a disk with something else on it stays untouched.
   And it puts newer shells on the disk for Raphael: one that works, one with a
   bit changed, and one that hangs.
+- **The stack check** (`tools/stack.py`) follows every call in the machine code
+  and adds up what the deepest path needs, so that no task can run out of stack,
+  in ring 3 or in the Keep, whatever a stranger sends.
 - **Review checks** (`tools/check.py`): `unsafe` only where it is allowed and
   listed in [UNSAFE.md](../UNSAFE.md), and the Keep under 10,000 lines.
 

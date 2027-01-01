@@ -35,14 +35,13 @@ no crates.
 
 Every primitive is checked against the official RFC/NIST **known-answer
 vectors** two ways: as host unit tests (`make test` runs them), and by
-`crypto::self_test()`, which the `check` program runs **in ring 3 at every
-boot**. ML-KEM-1024, ML-DSA-87 and SLH-DSA are pinned to the NIST ACVP
+`crypto::self_test()`, which runs in ring 3, in the self-check and when you type
+`crypto`. ML-KEM-1024, ML-DSA-87 and SLH-DSA are pinned to the NIST ACVP
 vectors — the full keys, signatures and ciphertext on the host (ML-KEM
 encaps/decaps, and ML-DSA and SLH-DSA keygen/sign/verify), and compact
 checks in ring 3 (ML-KEM keygen hashes plus a round-trip, and an ML-DSA and
 an SLH-DSA signature verify). A single wrong constant or rotation fails a
-vector,
-so this is a real correctness gate. It has not been through a security
+vector, so this is a real correctness gate. It has not been through a security
 audit, so — as the design doc itself budgets — nothing here protects
 anything real until it has.
 
@@ -50,92 +49,77 @@ anything real until it has.
 
 <sub>`drawbridge/`</sub>
 
-The protocol two Rook tasks (eventually two angels) use to talk securely.
-Each holds a long-term **hybrid identity** — an Ed25519 key and an
-ML-DSA-87 key; a three-message handshake gives them a shared, encrypted
-session:
+Drawbridge is how two Rooks prove who they are and agree on keys. Each has a
+long-term **hybrid identity**, an Ed25519 key and an ML-DSA-87 key, both made
+from one random secret that never leaves the machine.
 
-- A **hybrid, post-quantum key exchange**: each side contributes a fresh
-  **ephemeral X25519** key, and the initiator also offers an ephemeral
-  **ML-KEM-1024** encapsulation key that the responder encapsulates to. The
-  session key is derived from *both* shared secrets, so recovering it means
-  breaking a classical **and** a post-quantum problem. The ephemeral keys
-  are per-session, so the session stays **forward-secret** even if an
-  identity key is later stolen.
-- Each side **signs the transcript** — every public value of the handshake
-  — with **both** halves of its identity, Ed25519 and ML-DSA-87, for
-  **mutual authentication** bound to this exact exchange. A verifier
-  requires both signatures, so the identity holds even if elliptic curves
-  fall. The identities and signatures travel encrypted, so an eavesdropper
-  learns neither, and a valid tag also confirms the peer agreed the same
-  key.
-- The data channel numbers every message with a per-direction counter, so
-  a **replayed or reordered** message is refused.
+**The first time**, the two run a handshake of three messages:
 
-This is a SIGMA-style design hybridized with ML-KEM, the same shape the
-post-quantum work in TLS and Noise is taking, built only from `crypto`
-above. `drawbridge::self_test()` runs a full handshake and sealed exchange
-**in ring 3 at every boot**, and the host tests additionally prove
-tampering (of both the X25519 and the ML-KEM parts), replay, reorder, a
-pinned-identity mismatch and a low-order point are all caught. The caller
-supplies the random seed, drawn from the Keep's CSPRNG. Like the crypto
-beneath it, the protocol is **not audited**.
+- **Two key exchanges in one.** Each side brings a fresh X25519 key, and they
+  share an ML-KEM-1024 secret as well. The session's keys come from both, so an
+  attacker has to break a classical *and* a post-quantum problem. These keys are
+  never used twice, so what was recorded stays secret even if an identity is
+  stolen later.
+- **Two signatures each.** Each side signs everything public in the exchange
+  with both halves of its identity, and both have to check. Identities and
+  signatures travel encrypted, so someone who only listens learns neither.
+- **Six digits to compare.** All this proves that the other end holds its keys,
+  but not that it is the machine across the table. So both screens show a code
+  that comes from the whole exchange, and two people compare. The machine that
+  goes first commits to a random number, and reveals it only at the end. Whoever
+  sits in the middle has to settle on everything they send before they can know
+  a code, so all they have is one guess in a million, and four of those before
+  somebody has to type `castle` again. Without the commitment they could try
+  keys until the codes match, which takes a PC less than a minute.
 
-Inside one machine Rook doesn't need it: the Keep itself carries a message
-from one task to another and says who sent it, and no other task can see it.
+**Every time after that**, they *resume*. Both saved keys from the last time, and
+two messages of 48 bytes prove it and make new ones. That is small enough for a
+single LoRa packet, though nothing here is tied to LoRa.
 
-Both the key exchange and the identity are hybrid — classical *and*
-post-quantum, so an attacker must break both.
+- **Silence for strangers.** Whoever calls without the saved key gets no reply at
+  all, so they can't tell that anyone is there.
+- **Every call replaces the saved key.** One that is stolen later doesn't open
+  what was said before. Packets get lost and machines lose power, so each side
+  keeps the old key until it is sure of the other. A test cuts the power at every
+  moment of a call, and the two still know each other.
 
-Drawbridge is transport-agnostic — it is just byte messages. Across machines
-they ride **UDP on an ordinary Wi-Fi or Ethernet network**, the first
-edition's path, and **Courier** carries what follows.
-Keeping the messages small also lets them survive a low-power mesh link
-(the Pawn edition's LoRa radio), but nothing here is tied to LoRa.
+The keys of a session go to Courier, for a link that loses packets. Over a link
+that doesn't, a session can carry messages itself. It numbers them, and refuses
+any that are repeated or out of order.
 
-The full handshake above is **first contact**. It is heavy — the two
-~4.6 KB ML-DSA signatures dominate — so machines run it only once per
-peer, then save a key and **resume**. A resumption is two tiny messages
-(32 and 48 bytes — small enough even for a single LoRa packet): a fresh
-X25519 exchange keyed by the saved key, with no signatures and no ML-KEM,
-authenticated because only the real peer holds that key. Each resumption
-ratchets the saved key forward. Two machines can also establish the first
-saved key **in person** by **Castling** — a hybrid exchange over IR or a
-link cable, authenticated by presence and a six-digit code the two people
-compare, so no relay can sit between them. Both paths are in `drawbridge`
-and covered by host tests; wiring resumption and Castling into the running
-ring-3 demo comes next.
+The host tests change every part of every message, put someone in the middle, and
+play old messages back. The self-check runs a whole handshake in ring 3, and so
+does `drawbridge` in the shell. Like the cryptography beneath it, the protocol is
+**not audited**.
+
+Inside one machine Rook doesn't need any of this: the Keep itself carries a
+message from one task to another and says who sent it, and no other task can see
+it.
 
 ## Courier: reliable delivery
 
 <sub>`courier/`</sub>
 
-Across machines, Drawbridge's byte messages ride **Courier**, the doc's
-reliable, multi-stream transport — carried inside Drawbridge over UDP, so
-over an ordinary Wi-Fi or Ethernet network. It is modelled on QUIC, not a
-modified TCP: a datagram link that loses, reorders and duplicates packets
-becomes a set of independent **streams**, each an ordered, reliable run of
-messages.
+Courier makes reliable messages out of a network that isn't. It is modelled on
+QUIC rather than TCP, and travels as UDP, so any ordinary network can carry it.
 
-- A loss on one stream never stalls another — each stream delivers in
-  order on its own, and out-of-order messages wait in a bounded buffer.
-- Only the packets that actually went missing are resent: every message is
-  acknowledged, and a retransmit timer resends just the unacknowledged.
-- Every packet is sealed with ChaCha20-Poly1305 under a **monotonic packet
-  number** as its nonce, so the headers are encrypted and checked on every
-  packet and — unlike a Drawbridge session, which assumes ordered delivery
-  — Courier needs no order underneath it; a reordered, duplicated or
-  replayed packet is handled, not fatal. Its two directional keys come from
-  a Drawbridge handshake: Courier is what runs *inside* the sealed channel.
+- It has several **streams**. Each is a run of messages that arrive complete and
+  in order, and a loss on one doesn't hold up another.
+- A message is sent again until the other end says it has it, and only what went
+  missing is sent again.
+- Each packet is sealed with ChaCha20-Poly1305, with its number as the nonce. So
+  packets may come in any order, and everything but the number is encrypted.
+- **Each packet counts once.** One that is played back gets no answer, and neither
+  does one that somebody held back, unless it brings something new. In a test, a
+  stranger repeats everything that two Rooks ever said to each other, and hears
+  nothing.
 
-It is driven by a pull API (`send`, `poll_transmit`, `on_packet`,
-`poll_deliver`, `tick`), so its host tests prove reliable, in-order,
-stream-independent delivery over a simulated lossy, reordering, duplicating
-link, and feed it random and corrupted packets. Over a real (emulated)
-network card it carries a message between two machines; see
-[Gabriel](services.md#gabriel-on-a-real-wire). Flow and congestion control,
-connection migration between links and byte-stream framing are still to come.
-Not audited.
+Its tests run it over a link that loses, repeats and reorders packets, and feed it
+nonsense, both from strangers and from the other end.
+[Gabriel](services.md#gabriel-allies-and-nobody-else) uses it between two
+machines. It has no flow or congestion control beyond a fixed number of messages
+on their way at once, and a connection can't move from one kind of link to
+another yet. Not audited.
 
 ## The Great Seal: who may change Rook
 
@@ -206,9 +190,9 @@ and key renewal are still to come. Not audited.
 
 ## What is only for show
 
-Some keys are fixed and published in this repository, so that the demos
-behave the same for everyone. They protect nothing:
+The secrets of the development Round Table are published in this repository
+(`seal/examples/great_seal.rs`), so that everyone can build and seal a release.
+They protect nothing. A Rook that is to protect something needs a Table of its
+own, whose public keys go into `user/src/round_table.rs`.
 
-- the identities of Michael, `check` and the Vault (`user/src/lib.rs`), and of
-  the two machines in the network demo (`user/src/bin/gabriel.rs`);
-- the secrets of the development Round Table (`seal/examples/great_seal.rs`).
+Everything else that is secret is made at random on the machine it belongs to.

@@ -106,8 +106,7 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
   the task over, whatever it is doing. The side it left stays as it was, so he
   can switch back. A program that is up and working says so by *checking in*,
   which is how he knows whether to. The self-check updates a running program
-  and brings it back at every boot; see also
-  [Services](services.md#raphael-sealed-updates).
+  and brings it back; see also [Services](services.md#raphael-sealed-updates).
 
 ## The screen
 
@@ -167,15 +166,18 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
 | `abi/` | The system-call interface (call numbers, errors, message and status encodings), shared by the Keep and the user programs |
 | `user/` | Rook's user programs: Michael the supervisor, `check` the ring-3 test program, `vault` the storage service, `gabriel` the messenger, `raphael` the healer, `ward` for testing updates, and `shell` the console; `ata.rs`, `ne2000.rs` and `ps2.rs` in `user/src/` are the ring-3 disk, network and keyboard drivers. `user/src/sys.rs` is the other place `unsafe` is allowed |
 | `crypto/` | Rook's cryptography, from the specs: SHA-2, SHA-3/SHAKE, HMAC, HKDF, ChaCha20-Poly1305, X25519, Ed25519, ML-KEM-1024, ML-DSA-87, SLH-DSA, verified against the official vectors. No `unsafe`, no external crates |
-| `drawbridge/` | Rook's authenticated, encrypted session protocol: a SIGMA-style handshake and a sealed data channel, built on `crypto`. No `unsafe` |
+| `drawbridge/` | How two Rooks prove who they are and agree on keys: the first handshake with its code to compare, and resuming after that. Built on `crypto`. No `unsafe` |
 | `seal/` | The Great Seal: the Round Table policy and k-of-n Ed25519 + SLH-DSA signatures over software updates, built on `crypto`. No `unsafe` |
-| `remedy/` | Raphael's judgment: which release may run, its trial, and going back. Host-tested, with power cuts. No `unsafe` |
+| `remedy/` | Raphael's judgment: which release may run, its trial, going back, and getting a newer one from an ally. Host-tested, with power cuts. No `unsafe` |
 | `signet/` | The Signet: MAC and full-signature approvals of sensitive actions from a Knight, built on `crypto` and `drawbridge`. No `unsafe` |
-| `courier/` | Courier: reliable, multi-stream delivery over a lossy datagram link, each packet sealed — the transport that rides inside Drawbridge over UDP. No `unsafe` |
-| `net/` | Packet framing: Ethernet, ARP, IPv4 and UDP, parsed and built under the Gatehouse rules. No `unsafe` |
+| `tidings/` | Gabriel's judgment: castling, calls between allies, and what they ask each other. Host-tested, with bad networks, power cuts and strangers. No `unsafe` |
+| `courier/` | Courier: reliable, multi-stream delivery over a link that loses packets, each packet sealed. No `unsafe` |
+| `net/` | Packet framing: Ethernet, IPv4 and UDP, and nothing else. No `unsafe` |
+| `gatehouse/` | How bytes become the fields of a message, and back. Everything that reads a disk, a packet or a question goes through it. No `unsafe` |
 | `vault/` | The Vault: the filesystem, and the questions other programs may ask of it. Host-tested, with power cuts. No `unsafe` |
 | `tools/screen_art.py` | Turns the crest and the fonts into what the Keep draws, in `keep/assets/` |
 | `assets/` | The Rook crest; Rufus, the watchman; and the fonts, [Cinzel](https://github.com/NDISCOVER/Cinzel) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), both under the SIL Open Font License |
 | `UNSAFE.md` | Every unsafe use, and why it is sound |
 | `tools/check.py` | Review checks: unsafe only in the low-level modules and listed in UNSAFE.md; the Keep under 10,000 lines |
-| `tests/` | The tests that run Rook in QEMU: booting, two machines on a wire, and the shell |
+| `tools/stack.py` | Checks that nothing can run out of stack |
+| `tests/` | The tests that run Rook in QEMU: booting, the shell, and allies on a network |
