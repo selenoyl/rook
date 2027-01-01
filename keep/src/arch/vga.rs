@@ -3,7 +3,6 @@
 
 use super::paging::phys_to_virt;
 use super::port::{inb, outb};
-use super::sync::Exclusive;
 
 pub const WIDTH: usize = 80;
 pub const HEIGHT: usize = 25;
@@ -16,111 +15,6 @@ const FONT_PHYS: u64 = 0xA0000;
 const GLYPH_STRIDE: usize = 32;
 pub const GLYPH_ROWS: usize = 16;
 
-/// The text console's color until it is told another: white on black.
-const TEXT_ATTR: u8 = 0x0f;
-
-/// Where the next console character goes, and its color.
-struct Cursor {
-    row: usize,
-    col: usize,
-    attr: u8,
-}
-
-static CURSOR: Exclusive<Cursor> = Exclusive::new(Cursor {
-    row: 0,
-    col: 0,
-    attr: TEXT_ATTR,
-});
-
-/// Start the text console at the left of `row`, leaving what is above it
-/// on screen, with a blinking cursor.
-pub fn start_console(row: usize) {
-    CURSOR.with(|c| {
-        c.row = row.min(HEIGHT - 1);
-        c.col = 0;
-        c.attr = TEXT_ATTR;
-        show_cursor(c.row, c.col);
-    });
-}
-
-/// Read one text cell (character and attribute together).
-fn get(row: usize, col: usize) -> u16 {
-    let cell = (phys_to_virt(BUFFER_PHYS) as *const u16).wrapping_add(row * WIDTH + col);
-    // SAFETY: callers pass row < HEIGHT and col < WIDTH, so `cell` is inside
-    // the text buffer, mapped through the physical-memory window. Volatile,
-    // because it is device memory.
-    unsafe { cell.read_volatile() }
-}
-
-/// Write bytes to the text console at the cursor, advancing it: `\n` ends a
-/// line, `\r` returns to column 0, backspace (0x08) erases one cell,
-/// form-feed (0x0c) clears the screen, and 0x10 to 0x1f pick one of the 16
-/// colors for what follows. The screen scrolls when the cursor runs off the
-/// bottom. This is what the `print` system call drives.
-pub fn console_write(bytes: &[u8]) {
-    CURSOR.with(|c| {
-        for &b in bytes {
-            write_byte(c, b);
-        }
-        show_cursor(c.row, c.col);
-    });
-}
-
-fn write_byte(c: &mut Cursor, b: u8) {
-    match b {
-        b'\n' => newline(c),
-        b'\r' => c.col = 0,
-        0x0c => {
-            clear(TEXT_ATTR);
-            c.row = 0;
-            c.col = 0;
-            c.attr = TEXT_ATTR;
-        }
-        0x08 => {
-            if c.col > 0 {
-                c.col -= 1;
-            } else if c.row > 0 {
-                // The line wrapped here: step back to the row above.
-                c.row -= 1;
-                c.col = WIDTH - 1;
-            }
-            put(c.row, c.col, b' ', c.attr);
-        }
-        0x10..=0x1f => c.attr = b & 0x0f,
-        0x20..=0x7e => {
-            put(c.row, c.col, b, c.attr);
-            c.col += 1;
-            if c.col >= WIDTH {
-                newline(c);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn newline(c: &mut Cursor) {
-    c.col = 0;
-    if c.row + 1 >= HEIGHT {
-        scroll();
-    } else {
-        c.row += 1;
-    }
-}
-
-/// Move every row up one, clearing the bottom row: the console has reached
-/// the foot of the screen.
-fn scroll() {
-    for row in 1..HEIGHT {
-        for col in 0..WIDTH {
-            let cell = get(row, col);
-            put(row - 1, col, cell as u8, (cell >> 8) as u8);
-        }
-    }
-    for col in 0..WIDTH {
-        put(HEIGHT - 1, col, b' ', TEXT_ATTR);
-    }
-}
-
 /// Put one character on screen. Positions off screen are ignored.
 pub fn put(row: usize, col: usize, ch: u8, attr: u8) {
     if row >= HEIGHT || col >= WIDTH {
@@ -132,15 +26,6 @@ pub fn put(row: usize, col: usize, ch: u8, attr: u8) {
     // identity map, then by the physical-memory window. Volatile, because
     // the buffer is device memory.
     unsafe { cell.write_volatile(u16::from(attr) << 8 | u16::from(ch)) };
-}
-
-/// Fill the screen with blanks in one color.
-pub fn clear(attr: u8) {
-    for row in 0..HEIGHT {
-        for col in 0..WIDTH {
-            put(row, col, b' ', attr);
-        }
-    }
 }
 
 /// Set one of the 16 text colors to an exact 24-bit RGB value.
@@ -237,7 +122,7 @@ pub fn load_glyphs(glyphs: &[u8]) -> bool {
 }
 
 /// Show the blinking hardware cursor at a cell.
-fn show_cursor(row: usize, col: usize) {
+pub fn show_cursor(row: usize, col: usize) {
     let at = (row * WIDTH + col) as u16;
     write_register(CRT, 0x0A, 14); // an underline: rows 14 and 15 of the cell
     write_register(CRT, 0x0B, 15);

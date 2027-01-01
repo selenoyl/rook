@@ -27,6 +27,7 @@ mod memory;
 mod programs;
 mod random;
 mod sched;
+mod screen;
 mod syscall;
 mod trap;
 mod user;
@@ -134,7 +135,24 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
             fail_closed();
         }
     };
-    let booted = setup_memory(&boot, apic);
+    // The loader's graphics mode, or QEMU's own, unless told `text`.
+    let (graphics, source) = if boot.has_word("text") {
+        (None, "VGA text, as asked")
+    } else if let Some(mode) = boot.framebuffer() {
+        (Some(mode), "graphics, from the boot loader")
+    } else if let Some(mode) = arch::display::qemu_adapter() {
+        (Some(mode), "graphics, on QEMU's adapter")
+    } else {
+        (None, "VGA text, as there is no graphics mode")
+    };
+    kprintln!("[keep] screen: {source}");
+    if graphics.is_none() && boot.framebuffer_given() && !boot.has_word("text") {
+        // Perhaps just a description of text mode, perhaps one of a mode the
+        // Keep can't draw in, and then the screen stays dark.
+        kprintln!("[keep] screen: the loader described a screen the Keep can't use for graphics");
+    }
+    let booted = setup_memory(&boot, apic, graphics.as_ref());
+    screen::init(graphics);
     let tick_counts = setup_timer();
 
     let walls = arch::cpu::harden();
@@ -217,8 +235,7 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
     // keyboard and the screen, with Writs for those two and nothing else,
     // and Michael to bring it back if it ever falls.
     if let Some(shell) = booted.shell.as_ref() {
-        banner::draw_header();
-        arch::vga::start_console(banner::BELOW_HEADER);
+        banner::start_console();
         let task = spawn_user(
             "shell",
             shell,
@@ -431,7 +448,7 @@ struct Update {
 /// programs into address spaces of their own, then seal the frame
 /// allocator: from here on the Keep allocates nothing. `apic` is the local
 /// APIC's register page, which the new tables map.
-fn setup_memory(boot: &BootInfo, apic: u64) -> Booted {
+fn setup_memory(boot: &BootInfo, apic: u64, screen: Option<&bootinfo::Framebuffer>) -> Booted {
     let layout = arch::layout::kernel();
     let reserved = [
         Range {
@@ -444,7 +461,7 @@ fn setup_memory(boot: &BootInfo, apic: u64) -> Booted {
         },
     ];
     let mut frames = Frames::new(boot, &reserved, BOOT_MAP_LIMIT);
-    let kernel = match memory::build(&mut frames, boot.top_of_ram(), apic) {
+    let kernel = match memory::build(&mut frames, boot.top_of_ram(), apic, screen) {
         Ok(kernel) => kernel,
         Err(e) => {
             kprintln!("[keep] memory: could not build page tables: {e}");

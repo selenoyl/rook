@@ -39,7 +39,7 @@ fn main(falls: u64) -> ! {
     } else {
         SCREEN.colored(LIGHT_GREEN, "Michael brought the shell back.");
         SCREEN.color(DARK_GRAY);
-        say!("  It has fallen {falls} time(s); the Keep never stopped.");
+        say!("  Falls so far: {falls}. The Keep never stopped.");
     }
     SCREEN.colored(DARK_GRAY, "Type 'help' for commands.\n\n");
 

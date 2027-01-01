@@ -16,7 +16,7 @@ QEMU     := qemu-system-x86_64 -cpu max -m 128M -no-reboot
 DRIVE    := -drive file=$(DISK),format=raw,if=ide
 NET      := -netdev user,id=n0 -device ne2k_isa,netdev=n0
 
-.PHONY: all build user run test boot-test net-test shell-test check screen iso run-iso disk clean FORCE
+.PHONY: all build user run test boot-test net-test shell-test text-test iso-test check screen iso run-iso disk clean FORCE
 
 all: build
 
@@ -54,9 +54,9 @@ check:
 	cargo test -p courier -p crypto -p drawbridge -p net -p seal -p signet -p vault --target $(HOST)
 	python3 tools/check.py
 
-# The three QEMU suites don't depend on each other, so they run together.
+# The QEMU suites don't depend on each other, so they run together.
 test: build check $(DISK)
-	$(MAKE) --no-print-directory -j3 --output-sync=target boot-test net-test shell-test
+	$(MAKE) --no-print-directory -j4 --output-sync=target boot-test net-test shell-test text-test
 
 boot-test:
 	python3 tests/boot_test.py $(IMAGE)
@@ -66,6 +66,13 @@ net-test:
 
 shell-test:
 	python3 tests/shell_test.py $(IMAGE)
+
+text-test:
+	python3 tests/shell_test.py $(IMAGE) --text
+
+# The same through the BIOS and GRUB; needs what `make iso` needs.
+iso-test: $(ISO)
+	python3 tests/shell_test.py $(ISO)
 
 screen: build $(DISK)
 	python3 tools/screenshot.py $(IMAGE) build/screen.png
@@ -80,7 +87,7 @@ $(ISO): build tools/grub.cfg
 	mkdir -p build/iso/boot/grub
 	cp $(IMAGE) build/iso/boot/keep.bin
 	cp tools/grub.cfg build/iso/boot/grub/grub.cfg
-	grub-mkrescue --install-modules="multiboot normal" -o $(ISO) build/iso
+	grub-mkrescue --install-modules="multiboot normal all_video" -o $(ISO) build/iso
 	@echo "built $(ISO)"
 
 # Boot the ISO the way a real machine would: BIOS firmware, then GRUB, then

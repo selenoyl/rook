@@ -176,8 +176,8 @@ fn dhcp_probe(nic: &mut Ne2000, mac: &Mac) -> Option<Ip> {
     // The BOOTP/DHCP DISCOVER: a request from our MAC, broadcast flag set
     // so the server's reply comes back to us before we have an address,
     // the magic cookie, then one option saying "DHCP DISCOVER" and end.
-    // The whole thing is padded to 300 bytes — the BOOTP minimum (RFC
-    // 1542) that servers, QEMU's among them, expect before they answer.
+    // The whole thing is padded to 300 bytes, the smallest BOOTP message
+    // (RFC 1542), since some servers ignore shorter ones.
     let mut dhcp = [0u8; 300];
     dhcp[0] = 1; // op: request
     dhcp[1] = 1; // htype: Ethernet

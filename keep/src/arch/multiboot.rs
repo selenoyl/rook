@@ -7,16 +7,22 @@ const BOOT_MAGIC: u32 = 0x2BAD_B002;
 const INFO_LEN: usize = 52;
 const FLAG_CMDLINE: u32 = 1 << 2;
 const FLAG_MMAP: u32 = 1 << 6;
+/// The block goes on to describe the graphics mode, in these bytes.
+const FLAG_FRAMEBUFFER: u32 = 1 << 12;
+const FRAMEBUFFER_START: usize = 88;
+const FRAMEBUFFER_LEN: usize = 30;
 /// The boot page tables identity-map memory below this address.
 const MAPPED_LIMIT: u64 = 1 << 30;
 const MAX_MMAP_BYTES: u32 = 4096;
 const MAX_CMDLINE: usize = 255;
 
-/// The loader's memory map and command line, as raw bytes.
+/// The loader's memory map, command line and description of the graphics
+/// mode, as raw bytes.
 pub struct RawBootInfo {
     pub magic_ok: bool,
     pub mmap: &'static [u8],
     pub cmdline: &'static [u8],
+    pub framebuffer: &'static [u8],
 }
 
 fn mapped(addr: u32, len: u32) -> bool {
@@ -35,6 +41,7 @@ pub fn read(magic: u32, info: u32) -> RawBootInfo {
         magic_ok: false,
         mmap: &[],
         cmdline: &[],
+        framebuffer: &[],
     };
     if magic != BOOT_MAGIC || !mapped(info, INFO_LEN as u32) {
         return out;
@@ -58,6 +65,14 @@ pub fn read(magic: u32, info: u32) -> RawBootInfo {
             out.mmap =
                 unsafe { core::slice::from_raw_parts(addr as usize as *const u8, len as usize) };
         }
+    }
+
+    if flags & FLAG_FRAMEBUFFER != 0 && mapped(info, (FRAMEBUFFER_START + FRAMEBUFFER_LEN) as u32) {
+        let start = info as usize + FRAMEBUFFER_START;
+        // SAFETY: with this flag set the information block is long enough to
+        // hold these fields, and the range is checked as mapped.
+        out.framebuffer =
+            unsafe { core::slice::from_raw_parts(start as *const u8, FRAMEBUFFER_LEN) };
     }
 
     if flags & FLAG_CMDLINE != 0 {

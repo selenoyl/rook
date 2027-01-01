@@ -21,12 +21,13 @@
 #![forbid(unsafe_code)]
 
 use crate::arch::layout::{
-    self, APIC_VIRT, KERNEL_BASE, STACK_SIZE, Section, TASK_SLOTS, stack_top,
+    self, APIC_VIRT, FRAMEBUFFER_VIRT, KERNEL_BASE, STACK_SIZE, Section, TASK_SLOTS, stack_top,
 };
 use crate::arch::paging::{
     AddressSpace, FrameSource, GLOBAL, HUGE_PAGE_SIZE, MapError, NO_EXECUTE, PAGE_SIZE,
     PHYS_WINDOW, UNCACHED, WRITABLE,
 };
+use crate::bootinfo::Framebuffer;
 
 const CODE: u64 = GLOBAL;
 const READ_ONLY: u64 = GLOBAL | NO_EXECUTE;
@@ -44,12 +45,14 @@ pub struct KernelSpace {
     pub task_stacks: usize,
 }
 
-/// Build the Keep's address space, mapping RAM up to `top_of_ram` and the
-/// local APIC's registers from `apic`.
+/// Build the Keep's address space, mapping RAM up to `top_of_ram`, the
+/// local APIC's registers from `apic`, and the memory of the graphics
+/// screen, if there is one.
 pub fn build(
     frames: &mut impl FrameSource,
     top_of_ram: u64,
     apic: u64,
+    screen: Option<&Framebuffer>,
 ) -> Result<KernelSpace, MapError> {
     let layout = layout::kernel();
     let mut space = AddressSpace::new(frames)?;
@@ -73,6 +76,14 @@ pub fn build(
     }
 
     space.map_page(APIC_VIRT, apic, DEVICE, frames)?;
+    if let Some(screen) = screen {
+        let mut offset = 0;
+        while offset < screen.bytes() {
+            let (virt, phys) = (FRAMEBUFFER_VIRT + offset, screen.address + offset);
+            space.map_page(virt, phys, DEVICE, frames)?;
+            offset += PAGE_SIZE;
+        }
+    }
 
     let window = top_of_ram
         .min(WINDOW_LIMIT)

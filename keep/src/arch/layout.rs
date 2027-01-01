@@ -43,6 +43,8 @@ pub fn user_stack_overflow(addr: u64) -> bool {
 /// Device registers. The local APIC's page is first.
 pub const DEVICES: u64 = 0xFFFF_FE00_0000_0000;
 pub const APIC_VIRT: u64 = DEVICES;
+/// The screen's memory, in a graphics mode.
+pub const FRAMEBUFFER_VIRT: u64 = DEVICES + (1 << 30);
 
 /// Task stacks. Task slot `i` owns the `STACK_SLOT` bytes from
 /// `TASK_STACKS + i * STACK_SLOT`: the top `STACK_SIZE` bytes are its

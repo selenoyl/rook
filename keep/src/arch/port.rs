@@ -39,6 +39,16 @@ pub unsafe fn inb(port: u16) -> u8 {
     value
 }
 
+/// Read a 32-bit value from an I/O port. Same contract as [`inb`].
+pub unsafe fn inl(port: u16) -> u32 {
+    let value: u32;
+    // SAFETY: as for `inb`.
+    unsafe {
+        asm!("in eax, dx", out("eax") value, in("dx") port, options(nomem, nostack, preserves_flags))
+    };
+    value
+}
+
 /// Write a 16-bit value to an I/O port. Same contract as [`outb`].
 pub unsafe fn outw(port: u16, value: u16) {
     // SAFETY: as for `outb`.

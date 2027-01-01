@@ -14,19 +14,22 @@ use core::arch::global_asm;
 
 global_asm!(
     // Multiboot (version 1) header. Flags: page-align modules, provide a
-    // memory map, and use the address fields below (the image is a flat
-    // binary, not an ELF file).
+    // memory map, turn on the graphics mode below if there is one, and use
+    // the address fields below (the image is a flat binary, not an ELF
+    // file). QEMU's -kernel knows no graphics modes, and says so.
     ".section .multiboot, \"a\"",
     ".balign 4",
     "multiboot_header:",
     ".long 0x1BADB002",
-    ".long 0x00010003",
-    ".long -(0x1BADB002 + 0x00010003)",
+    ".long 0x00010007",
+    ".long -(0x1BADB002 + 0x00010007)",
     ".long multiboot_header",  // header_addr
     ".long __keep_phys_start", // load_addr
     ".long __load_end_phys",   // load_end_addr
     ".long __bss_end_phys",    // bss_end_addr
     ".long _start",            // entry_addr
+    ".long 0",                 // mode_type: pixels
+    ".long 1024, 768, 32",     // width, height, bits per pixel
     "",
     ".section .boot.text, \"ax\"",
     ".code32",
@@ -162,6 +165,6 @@ global_asm!(
 extern "C" fn keep_entry(magic: u32, info: u32) -> ! {
     super::serial::init();
     let raw = super::multiboot::read(magic, info);
-    let boot = crate::bootinfo::BootInfo::parse(raw.mmap, raw.cmdline);
+    let boot = crate::bootinfo::BootInfo::parse(raw.mmap, raw.cmdline, raw.framebuffer);
     crate::keep_main(raw.magic_ok, boot)
 }

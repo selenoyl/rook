@@ -144,7 +144,7 @@ fn print(handle: u64, address: u64, length: u64) -> u64 {
     let mut buffer = [0u8; MAX_PRINT as usize];
     let bytes = &mut buffer[..length as usize];
     cpu::copy_from_user(bytes, address);
-    arch::vga::console_write(bytes);
+    crate::screen::console_write(bytes);
     0
 }
 
