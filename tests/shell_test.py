@@ -113,6 +113,12 @@ class Machine:
         for c in text:
             self.press(f"shift-{c.lower()}" if c.isupper() else KEY_NAMES.get(c, c))
 
+    def picture(self):
+        """The screen as a Pillow image."""
+        from PIL import Image
+        self.command(f"screendump {self.dump}")
+        return Image.open(self.dump).copy()
+
     def text_cells(self):
         """The text screen's cells, a character and a color byte each."""
         dump = self.command(f"xp /{TEXT_COLS * TEXT_ROWS}hx 0xb8000")
@@ -128,11 +134,15 @@ class Machine:
             return f.read() if graphics else b""
 
     def screen(self):
-        if self.text:
-            text = "".join(chr(c & 0xFF) if 0x20 <= c & 0xFF < 0x7F else "#" for c in self.text_cells())
-            return [text[i:i + TEXT_COLS].rstrip() for i in range(0, len(text), TEXT_COLS)]
-        pixels = self.pixels()
-        return [self.read_row(pixels, row) for row in range(ROWS)] if pixels else []
+        """The lines of text on the screen. None in any other mode, or on the loading screen."""
+        art, _, _ = self.loading_screen
+        cells = self.text_cells() if self.text else self.pixels()
+        if not cells or cells[:len(art)] == art:
+            return []
+        if not self.text:
+            return [self.read_row(cells, row) for row in range(ROWS)]
+        text = "".join(chr(c & 0xFF) if 0x20 <= c & 0xFF < 0x7F else "#" for c in cells)
+        return [text[i:i + TEXT_COLS].rstrip() for i in range(0, len(text), TEXT_COLS)]
 
     def read_row(self, pixels, row):
         """The text in a row of cells, with "#" for anything but a letter."""
@@ -163,23 +173,30 @@ class Machine:
         return self.letters[shape]
 
     def watch_loading(self, save=None):
-        """Watch the loading screen until it has been gone for half a second. Returns
-        when it was right, to the last pixel, and how far its line was lit then."""
+        """Watch the loading screen until it has been gone for half a second. Returns how
+        far its line was lit each time that the screen was right, to the last pixel."""
         before, lines, after = self.loading_screen
-        seen, deadline = [], time.time() + BOOT_TIMEOUT
+        size = len(next(iter(lines)))
+        seen, picture, deadline = [], None, time.time() + BOOT_TIMEOUT
         while time.time() < deadline:
+            if seen:
+                # The machine waits while this looks, so that it misses nothing.
+                self.command("cont")
+                time.sleep(0.03)
+                self.command("stop")
             screen = self.text_cells() if self.text else self.pixels()
-            line = screen[len(before):len(before) + len(next(iter(lines)))]
-            below = screen[len(before) + len(line):]
+            line, below = screen[len(before):][:size], screen[len(before) + size:]
             lit = lines.get(tuple(line) if self.text else line)
-            # Cut short where QEMU shows a line less.
+            # The end is cut off where QEMU shows a line less.
             if lit is None or screen[:len(before)] != before or not below or below != after[:len(below)]:
                 continue
-            seen.append((time.time(), lit))
+            seen.append(lit)
             deadline = time.time() + 0.5
-            if save and lit > 0.6:
-                save_screen(self, save)
-                save = None
+            if save and not picture and lit > 0.6:
+                picture = self.picture()
+        self.command("cont")
+        if picture:
+            picture.save(save)
         return seen
 
     def wait_for(self, what, timeout=STEP_TIMEOUT):
@@ -368,11 +385,9 @@ class Bench:
 def commands(bench):
     """The loading screen, and what the shell does without a disk."""
     m = bench.start(disk=False)
-    seen = m.watch_loading(bench.args.save)
-    yield f"the loading screen is right, {'cell for cell' if m.text else 'pixel for pixel'}", len(seen) > 2
-    yield "it stays long enough to be seen", seen[-1][0] - seen[0][0] > 1
-    lit = [far for _, far in seen]
-    yield "light runs out along its line meanwhile", lit == sorted(lit) and len(set(lit)) > 5 and lit[-1] == 1
+    lit = m.watch_loading(bench.args.save)
+    yield f"the loading screen is right, {'cell for cell' if m.text else 'pixel for pixel'}", len(set(lit)) > 5
+    yield "light runs out along its line, and gets there before the shell does", lit == sorted(lit) and lit[-1] == 1
     yield "then the shell has the screen, with the prompt at the top", m.wait_for(only_a_prompt)
     if m.iso:
         log = open(m.serial_log, errors="replace").read()
@@ -519,14 +534,6 @@ def silent_update(bench):
     yield "a newer shell that never checks in makes way for the built-in one", up and m.ask("about\n", f"Rook {RELEASE}")
     m, up = bench.boot()
     yield "and isn't tried again", up
-
-
-def save_screen(m, path):
-    from PIL import Image
-    ppm = os.path.splitext(path)[0] + ".ppm"
-    m.command(f"screendump {os.path.abspath(ppm)}")
-    Image.open(ppm).save(path)
-    os.remove(ppm)
 
 
 def main():
