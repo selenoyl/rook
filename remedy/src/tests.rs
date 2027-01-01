@@ -8,7 +8,8 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use tidings::Trouble;
 use tidings::trade::Offer;
-use vault::testing::{Asking, Disk};
+use vault::client::Client;
+use vault::testing::{Asking, Disk, PASSWORD};
 use vault::{Area, Name};
 
 const SHELL: Program = Program {
@@ -52,6 +53,7 @@ fn working(release: Release) -> Vec<u8> {
 }
 
 /// A pretend Keep, looking after one program.
+#[derive(Clone)]
 struct Machine {
     now: u64,
     /// The image on the side it runs on, and on the other.
@@ -62,10 +64,33 @@ struct Machine {
     /// Every image that started, with its news.
     started: Vec<(Vec<u8>, u64)>,
     log: Vec<String>,
+    /// When someone types the Vault's password, and through whom.
+    opens: Option<(u64, Client<Asking>)>,
+    table: &'static RoundTable,
 }
 
 #[derive(Clone)]
 struct Pretend(Rc<RefCell<Machine>>);
+
+impl Pretend {
+    fn new(built_in: &[u8]) -> Pretend {
+        Pretend(Rc::new(RefCell::new(Machine {
+            now: 100,
+            side: built_in.to_vec(),
+            other: Vec::new(),
+            running: None,
+            started: Vec::new(),
+            log: Vec::new(),
+            opens: None,
+            table: &table().table,
+        })))
+    }
+
+    /// Another machine that is just like this one is now.
+    fn copy(&self) -> Pretend {
+        Pretend(Rc::new(RefCell::new(self.0.borrow().clone())))
+    }
+}
 
 impl Keep for Pretend {
     fn watch(&self, writ: u64) -> u64 {
@@ -133,7 +158,12 @@ impl Keep for Pretend {
     }
 
     fn wait(&self) {
-        self.0.borrow_mut().now += 1;
+        let mut m = self.0.borrow_mut();
+        m.now += 1;
+        let now = m.now;
+        if let Some((_, porter)) = m.opens.take_if(|(when, _)| now >= *when) {
+            porter.unlock(PASSWORD).unwrap();
+        }
     }
 
     fn log(&self, line: Arguments) {
@@ -143,15 +173,27 @@ impl Keep for Pretend {
 
 struct Table {
     seats: [SeatKeys; 3],
+    /// It takes two of them.
     table: RoundTable,
+    /// It takes one. That is for the tests that start a machine hundreds of
+    /// times, as to check an approval takes longer than all the rest.
+    quick: RoundTable,
 }
 
 fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
     TABLE.get_or_init(|| {
         let seats = [1, 2, 3].map(|n| SeatKeys::from_secret(&[n; 32]));
-        let table = RoundTable::new(1, 2, &seats.each_ref().map(SeatKeys::public)).unwrap();
-        Table { seats, table }
+        let of = |needed| {
+            let seats = seats.each_ref().map(SeatKeys::public);
+            RoundTable::new(1, needed, &seats).unwrap()
+        };
+        let (table, quick) = (of(2), of(1));
+        Table {
+            seats,
+            table,
+            quick,
+        }
     })
 }
 
@@ -212,14 +254,18 @@ impl Boot {
 }
 
 fn boot_with(disk: Option<&Disk>, built_in: &[u8]) -> Boot {
-    let machine = Pretend(Rc::new(RefCell::new(Machine {
-        now: 100,
-        side: built_in.to_vec(),
-        other: Vec::new(),
-        running: None,
-        started: Vec::new(),
-        log: Vec::new(),
-    })));
+    boot_of(Pretend::new(built_in), disk)
+}
+
+/// A boot of the machine with this release built in, where one approval is
+/// enough.
+fn quick_boot(disk: &Disk) -> Boot {
+    let machine = Pretend::new(&working(RELEASE));
+    machine.0.borrow_mut().table = &table().quick;
+    boot_of(machine, Some(disk))
+}
+
+fn boot_of(machine: Pretend, disk: Option<&Disk>) -> Boot {
     let raised = healer(disk, &machine).raise(SHELL);
     let took = machine.now() - 100;
     Boot {
@@ -233,7 +279,7 @@ fn healer(disk: Option<&Disk>, machine: &Pretend) -> Healer<Asking, Pretend> {
     Healer {
         files: Asking::on(disk, badge::RAPHAEL),
         keep: machine.clone(),
-        table: table().table.clone(),
+        table: machine.0.borrow().table.clone(),
     }
 }
 
@@ -266,6 +312,27 @@ fn a_newer_release_in_the_vault_runs_from_then_on() {
     let second = boot(&disk);
     assert_eq!(second.started(), [(working(NEWER), 0)]);
     assert_eq!(second.took, 0);
+}
+
+#[test]
+fn while_the_vault_is_locked_nothing_starts() {
+    let disk = Disk::formatted();
+    disk.plant(Area::Releases, "shell", &sealed(NEWER, &working(NEWER)));
+    let machine = Pretend::new(&working(RELEASE));
+    let files = Asking::locked(Some(&disk), badge::RAPHAEL);
+    machine.0.borrow_mut().opens = Some((9000, files.0.instead(badge::PORTER)));
+    let table = table().table.clone();
+    let healer = Healer {
+        files,
+        keep: machine.clone(),
+        table,
+    };
+    assert_eq!(healer.raise(SHELL), Ok(()));
+    // The one that came with the boot image was at hand all that time.
+    let started = machine.0.borrow().started.clone();
+    assert_eq!(started, [(working(NEWER), 0)]);
+    assert!(machine.now() >= 9000);
+    assert_eq!(counter(&disk), Some(NEWER));
 }
 
 #[test]
@@ -478,7 +545,7 @@ fn a_power_cut_at_any_moment_leaves_a_machine_that_starts() {
             (NEWER, b"silent".to_vec(), RELEASE),
             (OLDER, working(OLDER), RELEASE),
         ] {
-            let package = sealed(stored, &image);
+            let package = sealed_by(&[0], shell(), stored, &image);
             for counter in [None, Some(OLDER), Some(RELEASE)] {
                 let package = package.clone();
                 scope.spawn(move || cut_the_power(&package, counter, best));
@@ -496,13 +563,13 @@ fn cut_the_power(package: &[u8], known: Option<Release>, best: Release) {
     for cut in 0.. {
         let disk = origin.copy();
         disk.cut_after(cut);
-        let _ = boot(&disk);
+        let _ = quick_boot(&disk);
         let was_cut = disk.is_cut();
         disk.cut_after(usize::MAX);
         let between = counter(&disk);
         assert!(between >= known, "the counter went back");
 
-        let after = boot(&disk);
+        let after = quick_boot(&disk);
         assert_eq!(after.raised, Ok(()));
         assert_eq!(after.runs(), Some(working(best)));
         assert_eq!(counter(&disk), Some(best));
@@ -998,24 +1065,23 @@ fn a_power_cut_during_an_update_leaves_a_machine_that_starts() {
 fn cut_the_power_of_an_update(stored: Option<Release>, image: &[u8], best: Release) {
     let origin = Disk::formatted();
     if let Some(release) = stored {
-        let package = sealed(release, &working(release));
+        let package = sealed_by(&[0], shell(), release, &working(release));
         origin.plant(Area::Releases, "shell", &package);
     }
-    let package = sealed(NEWEST, image);
+    let package = sealed_by(&[0], shell(), NEWEST, image);
     let friends = || vec![friend("tower", NEWEST, package.clone())];
-    boot(&origin);
+    let first = quick_boot(&origin);
     let known = counter(&origin);
     for cut in 0.. {
         let disk = origin.copy();
-        let first = boot(&disk);
         disk.cut_after(cut);
-        update(Some(&disk), &first.machine, friends());
+        update(Some(&disk), &first.machine.copy(), friends());
         let was_cut = disk.is_cut();
         disk.cut_after(usize::MAX);
         let between = counter(&disk);
         assert!(between >= known, "the counter went back");
 
-        let after = boot(&disk);
+        let after = quick_boot(&disk);
         assert_eq!(after.raised, Ok(()));
         let runs = after.runs().unwrap();
         let old = working(stored.unwrap_or(RELEASE));
@@ -1023,7 +1089,7 @@ fn cut_the_power_of_an_update(stored: Option<Release>, image: &[u8], best: Relea
         assert!(was_cut || runs == working(best));
         update(Some(&disk), &after.machine, friends());
         assert_eq!(after.runs(), Some(working(best)));
-        assert_eq!(boot(&disk).runs(), Some(working(best)));
+        assert_eq!(quick_boot(&disk).runs(), Some(working(best)));
         assert_eq!(counter(&disk), Some(best));
         if !was_cut {
             assert!(cut > 0);

@@ -14,6 +14,7 @@
 //!   handle 4  a Restart Writ for a third copy, which the peer leaves waiting
 //!   handle 5  read the ward's image, to swap the peer for
 //!   handle 6  ask Gabriel
+//!   handle 7  ask the Vault as the porter does, who may open it
 //!
 //! The peer's one Writ is to listen at handle 0, and the third copy's to ask
 //! the peer, at handle 0 too. In the role that checks the network card, that
@@ -39,8 +40,9 @@ const UPDATE: u64 = 3;
 const LEFT: u64 = 4;
 const WARD: u64 = 5;
 const GABRIEL: u64 = 6;
+const AS_PORTER: u64 = 7;
 /// A handle the Keep put no Writ at.
-const NO_WRIT: u64 = 7;
+const NO_WRIT: u64 = 8;
 /// Where the peer listens, and where the third copy asks it.
 const ASKED: u64 = 0;
 const ASKS_PEER: u64 = 0;
@@ -197,7 +199,7 @@ fn entropy() -> Result<(), &'static str> {
 fn cryptography() -> Result<(), &'static str> {
     expect(crypto::self_test(), "cryptography known-answer vectors")?;
     let _ = user::log(
-        "crypto: SHA-2/3, ChaCha20-Poly1305, X25519, Ed25519, ML-KEM-1024, ML-DSA-87, SLH-DSA verified",
+        "crypto: SHA-2/3, ChaCha20-Poly1305, Argon2id, X25519, Ed25519, ML-KEM-1024, ML-DSA-87, SLH-DSA verified",
     );
     expect(drawbridge::self_test(), "Drawbridge handshake and session")?;
     let _ = user::log("drawbridge: authenticated session established and verified");
@@ -574,16 +576,35 @@ fn supervisor(devices: bool) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// What the disk image ships with (vault/examples/mkvault.rs).
+/// What the disk image ships with (vault/examples/mkvault.rs), and the
+/// password that the Makefile gives it.
 const MOTD: &[u8] = b"The Keep holds. Rook stands watch.\n";
+const PASSWORD: &[u8] = b"open sesame";
 
-/// Read a file the disk came with, then write one longer than any message,
-/// read it back, and remove it.
+/// Open the Vault and read a file the disk came with, then write one longer
+/// than any message, read it back, and remove it.
 fn vault() -> Result<(), &'static str> {
     const LENGTH: usize = 100_000;
     let vault = files::through(VAULT);
+    let porter = files::through(AS_PORTER);
     let name = |name: &[u8]| Name::new(name).map_err(|_| "a good name");
     let (motd, scratch) = (name(b"motd")?, name(b"scratch")?);
+
+    expect(
+        vault.info() == Err(files::Error::Locked)
+            && vault.find(Area::Home, &motd) == Err(files::Error::Locked),
+        "the Vault starts out locked",
+    )?;
+    expect(
+        vault.unlock(PASSWORD) == Err(files::Error::NotAllowed),
+        "only the porter may open it",
+    )?;
+    expect(
+        porter.unlock(b"open barley") == Err(files::Error::WrongPassword),
+        "a wrong password doesn't open it",
+    )?;
+    expect(porter.unlock(PASSWORD) == Ok(()), "the right one does")?;
+    let _ = user::log("vault: it was locked, and only its password opened it");
 
     let mut room = [0; 64];
     expect(

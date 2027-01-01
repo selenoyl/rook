@@ -15,13 +15,14 @@ use crate::{fail_closed, programs};
 
 /// Where each service listens: the angels, and the other side of the
 /// self-check's messages. The shell asks them all, Raphael asks Gabriel and
-/// the Vault, and Gabriel the Vault. So nobody ever waits for someone who
-/// waits for them.
+/// the Vault, and Gabriel and the porter ask the Vault. So nobody ever waits
+/// for someone who waits for them.
 const MICHAEL_EP: usize = 0;
 const VAULT_EP: usize = 1;
 const PEER_EP: usize = 2;
 const RAPHAEL_EP: usize = 3;
 const GABRIEL_EP: usize = 4;
+const PORTER_EP: usize = 5;
 
 /// Michael's handles: where he listens, and then a Restart Writ for each
 /// angel on his roster (`ROSTER` in user/src/angels.rs).
@@ -31,8 +32,9 @@ const MICHAEL_LISTENS: Writ = Writ::Listen {
 const VAULT_POST: usize = 1;
 const RAPHAEL_POST: usize = 2;
 const GABRIEL_POST: usize = 3;
-const SHELL_POST: usize = 4;
-const CHECK_POST: usize = 5;
+const PORTER_POST: usize = 4;
+const SHELL_POST: usize = 5;
+const CHECK_POST: usize = 6;
 
 /// The primary ATA bus, for the Vault.
 const DISK_PORTS: Writ = Writ::Io {
@@ -44,10 +46,20 @@ const NETWORK_PORTS: Writ = Writ::Io {
     base: 0x300,
     count: 0x20,
 };
-/// The PS/2 keyboard controller (0x60 data, 0x64 status), for the shell.
+/// The PS/2 keyboard controller (0x60 data, 0x64 status), for the porter.
 const KEYBOARD_PORTS: Writ = Writ::Io {
     base: 0x60,
     count: 5,
+};
+/// What the Vault fills to make a key from a password (`MEMORY` in
+/// user/src/bin/vault.rs).
+const VAULT_MEMORY: u64 = 64 * 1024 * 1024;
+
+/// To ask the Vault as the porter does, who may open and lock it. The
+/// self-check gets this too, for the disk that the tests made.
+const AS_PORTER: Writ = Writ::Ask {
+    endpoint: VAULT_EP,
+    badge: abi::badge::PORTER,
 };
 
 /// What the Keep waits for, once everyone is at their post.
@@ -99,16 +111,17 @@ pub fn muster(boot: &BootInfo, frames: &mut Frames) -> Watch {
         _ => {}
     }
 
-    // What a person meets: the shell, with the Vault for its files, Gabriel
-    // for the network, and Raphael to pick the version it runs. Michael is
-    // there if one falls.
+    // What a person meets: the porter, who sees what they type and asks for
+    // the password, and the shell, with the Vault for its files, Gabriel for
+    // the network, and Raphael to pick the version it runs. Michael is there
+    // if one falls.
     if boot.has_word("shell") {
         let ask = |endpoint| Writ::Ask {
             endpoint,
             badge: abi::badge::SHELL,
         };
         let writs = [
-            KEYBOARD_PORTS,
+            ask(PORTER_EP),
             Writ::Console,
             ask(MICHAEL_EP),
             ask(VAULT_EP),
@@ -119,6 +132,16 @@ pub fn muster(boot: &BootInfo, frames: &mut Frames) -> Watch {
         watch_over(SHELL_POST, shell);
         watch_over(VAULT_POST, hall.vault());
         watch_over(GABRIEL_POST, hall.gabriel());
+        let writs = [
+            KEYBOARD_PORTS,
+            Writ::Console,
+            Writ::Listen {
+                endpoint: PORTER_EP,
+            },
+            AS_PORTER,
+        ];
+        let porter = hall.stand("porter", programs::PORTER, 0, &writs);
+        watch_over(PORTER_POST, porter);
         let ask = |endpoint| Writ::Ask {
             endpoint,
             badge: abi::badge::RAPHAEL,
@@ -175,13 +198,18 @@ impl Hall<'_> {
         role: u64,
         writs: &[Writ],
     ) -> usize {
-        let slot = self.enlist(Recruit {
+        self.start(Recruit {
             name,
             image,
             role,
             writs,
-            updatable: false,
-        });
+            ..Recruit::default()
+        })
+    }
+
+    fn start(&mut self, recruit: Recruit) -> usize {
+        let name = recruit.name;
+        let slot = self.enlist(recruit);
         if !garrison::start(slot, 0) {
             kprintln!("[keep] user: can't start {name}; stopping");
             fail_closed();
@@ -205,6 +233,7 @@ impl Hall<'_> {
             role,
             writs,
             updatable: true,
+            ..Recruit::default()
         });
         kprintln!("[keep] user: task {slot} ({name}) held until its version is picked");
         slot
@@ -229,13 +258,20 @@ impl Hall<'_> {
             Writ::Restart { slot: left },
             Writ::File(programs::WARD),
             ask(GABRIEL_EP),
+            AS_PORTER,
         ];
         self.stand("check", image, role, &writs)
     }
 
     fn vault(&mut self) -> usize {
         let listen = Writ::Listen { endpoint: VAULT_EP };
-        self.stand("vault", programs::VAULT, 0, &[DISK_PORTS, listen])
+        self.start(Recruit {
+            name: "vault",
+            image: programs::VAULT,
+            writs: &[DISK_PORTS, listen],
+            memory: VAULT_MEMORY,
+            ..Recruit::default()
+        })
     }
 
     fn gabriel(&mut self) -> usize {

@@ -6,6 +6,9 @@
 //! crate, where it can be tested without a machine. If there is no card that
 //! he can drive, he tells whoever asks just that.
 //!
+//! When the Vault is locked, he starts over with his memory as new. So there
+//! is no key left in it, wherever it may have been copied to.
+//!
 //! The Keep seeds his capability table at boot:
 //!   handle 0  the network card: a Card Writ, or an I/O Writ for its ports
 //!   handle 1  listen for questions
@@ -18,8 +21,8 @@
 
 use core::fmt::Arguments;
 use tidings::wire::MAX_FRAME;
-use tidings::{Host, Messenger, without_a_card};
-use user::abi::MAX_MESSAGE;
+use tidings::{Host, Messenger, Trouble, write_trouble};
+use user::abi::{MAX_MESSAGE, exit};
 use user::files;
 use user::ne2000::Ne2000;
 use user::tulip::Tulip;
@@ -37,6 +40,11 @@ const ANSWER: usize = MAX_MESSAGE as usize;
 user::program!(main);
 
 fn main(_: u64) -> ! {
+    if user::random(&mut [0; 32]).is_err() {
+        // Without secrets he is no use, and it is better to say nothing.
+        let _ = user::log("there are no random numbers here, so he stays silent");
+        idle(Trouble::NoRandom);
+    }
     // Only one of them goes with his Writ.
     let card = Tulip::open(CARD)
         .map(Card::Tulip)
@@ -45,9 +53,14 @@ fn main(_: u64) -> ! {
         Some(card) => stand_watch(card),
         None => {
             let _ = user::log("there is no network card that he can drive");
-            serve(FOREVER, |_, _, room| without_a_card(room), || {})
+            idle(Trouble::NoCard)
         }
     }
+}
+
+/// Tell whoever asks why he does nothing.
+fn idle(why: Trouble) -> ! {
+    serve(FOREVER, |_, _, room| write_trouble(why, room), || {})
 }
 
 fn stand_watch(card: Card) -> ! {
@@ -128,8 +141,8 @@ impl Host for Post {
     fn random(&mut self) -> [u8; 32] {
         let mut bytes = [0; 32];
         if user::random(&mut bytes).is_err() {
-            // Without it he has no secrets, so he says nothing.
-            let _ = user::log("the Keep gives him no random bytes");
+            // It did at first.
+            let _ = user::log("the Keep gives him no random bytes any more");
             user::exit(1);
         }
         bytes
@@ -141,5 +154,9 @@ impl Host for Post {
 
     fn log(&self, line: Arguments) {
         let _ = user::logf(line);
+    }
+
+    fn forget(&mut self) {
+        user::exit(exit::AGAIN)
     }
 }

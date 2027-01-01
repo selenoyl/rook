@@ -2,7 +2,8 @@
 //! files, whole or in parts.
 
 use crate::service::{Info, Listed, MAX_MESSAGE, PART, Question};
-use crate::{Area, Error, Name};
+use crate::{Area, Error, Name, SpareKey};
+use crypto::wipe;
 use gatehouse::Reader;
 
 /// Carries a question to the Vault and the answer back into `room`. Returns
@@ -34,14 +35,18 @@ impl<A: Ask> Client<A> {
     ) -> Result<T, Error> {
         let mut message = [0; MAX_MESSAGE];
         let length = question.write(&mut message).ok_or(Error::BadQuestion)?;
-        let mut room = [0; MAX_MESSAGE];
         let question = message.get(..length).unwrap_or_default();
-        let length = self.0.ask(question, &mut room).ok_or(Error::Silent)?;
-        let answer = room.get(..length).ok_or(Error::Silent)?;
-        match answer.split_first().ok_or(Error::Silent)? {
-            (0, answer) => read(answer).ok_or(Error::Silent),
-            (&error, _) => Err(Error::from_byte(error).unwrap_or(Error::Silent)),
-        }
+        let mut room = [0; MAX_MESSAGE];
+        let length = self.0.ask(question, &mut room);
+        let result = match length.and_then(|length| room.get(..length)?.split_first()) {
+            Some((0, answer)) => read(answer).ok_or(Error::Silent),
+            Some((&error, _)) => Err(Error::from_byte(error).unwrap_or(Error::Silent)),
+            None => Err(Error::Silent),
+        };
+        // There may have been a password in one, or a spare key in the other.
+        wipe(&mut message);
+        wipe(&mut room);
+        result
     }
 
     pub fn info(&self) -> Result<Info, Error> {
@@ -139,7 +144,8 @@ impl<A: Ask> Client<A> {
         self.ask(Question::Begin { area, name, length }, nothing)
     }
 
-    /// The next part, at most `PART` bytes. All but the last are whole blocks.
+    /// The next part, at most `PART` bytes. All but the last are a multiple of
+    /// `DATA`.
     pub fn put(&self, offset: u64, part: &[u8]) -> Result<(), Error> {
         self.ask(Question::Put { offset, part }, nothing)
     }
@@ -153,9 +159,30 @@ impl<A: Ask> Client<A> {
         self.ask(Question::Remove { area, name }, nothing)
     }
 
-    /// Make a blank disk a Vault.
-    pub fn format(&self) -> Result<(), Error> {
-        self.ask(Question::Format, nothing)
+    /// Make a blank disk a Vault with this password. Returns its spare key,
+    /// which nobody can look up later.
+    pub fn format(&self, password: &[u8]) -> Result<SpareKey, Error> {
+        self.ask(Question::Format { password }, SpareKey::read)
+    }
+
+    /// Open the Vault with its password or its spare key.
+    pub fn unlock(&self, password: &[u8]) -> Result<(), Error> {
+        self.ask(Question::Unlock { password }, nothing)
+    }
+
+    /// Have the Vault forget its keys, until it is unlocked again.
+    pub fn lock(&self) -> Result<(), Error> {
+        self.ask(Question::Lock, nothing)
+    }
+
+    /// Change the password. `old` may be the spare key as well.
+    pub fn set_password(&self, old: &[u8], new: &[u8]) -> Result<(), Error> {
+        self.ask(Question::SetPassword { old, new }, nothing)
+    }
+
+    /// Get a new spare key. The one before opens nothing any more.
+    pub fn new_spare(&self, password: &[u8]) -> Result<SpareKey, Error> {
+        self.ask(Question::NewSpare { password }, SpareKey::read)
     }
 }
 

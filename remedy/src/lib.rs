@@ -17,9 +17,10 @@
 //! to check in with the Keep. If it does, the counter moves up to it. If it
 //! doesn't, the one before it comes back, and the counter stays.
 //!
-//! **What this rests on.** The counter is a file on the disk. Whoever can
-//! write to the disk from outside Rook can turn it back, and so can a new
-//! disk. Stopping that takes hardware that counts.
+//! **What this rests on.** The counter is a file in the Vault, where nobody
+//! without the password can change it. But whoever has the disk can put back
+//! all of an older state of it, or a blank disk in its place. Stopping that
+//! takes hardware that counts.
 //!
 //! Everything here can be tested without a machine: the Keep is a trait, and
 //! so is the way to the Vault. Like the cryptography beneath it, it has not
@@ -118,15 +119,22 @@ pub struct Healer<A, K> {
 impl<A: Ask, K: Keep> Healer<A, K> {
     /// Start a program in the newest release that may run.
     ///
-    /// Without a Vault there is nothing to go by, and the one that came with
-    /// the boot image starts.
+    /// While the Vault is locked nobody knows which one that is, so this
+    /// waits until someone has opened it. Without a Vault there is nothing to
+    /// go by, and the one that came with the boot image starts.
     pub fn raise(&self, program: Program) -> Result<(), Barred> {
         let Program { name, writ } = program;
         if status::kind(self.keep.watch(writ)) != status::HELD {
             // It is up already, and it is Raphael who fell.
             return Ok(());
         }
-        let counter = match self.counter(program) {
+        let counter = loop {
+            match self.counter(program) {
+                Err(vault::Error::Locked) => self.keep.wait(),
+                known => break known,
+            }
+        };
+        let counter = match counter {
             Ok(counter) => counter,
             Err(why) => {
                 self.keep.log(format_args!(
@@ -239,14 +247,17 @@ impl<A: Ask, K: Keep> Healer<A, K> {
 
     /// Remove the release in the Vault.
     fn forget(&self, program: Program) {
+        let name = program.name;
         let removed = program
             .file()
             .and_then(|file| self.files.remove(Area::Releases, &file));
-        if let Err(why) = removed {
-            let name = program.name;
-            self.keep.log(format_args!(
+        match removed {
+            Ok(()) => self
+                .keep
+                .log(format_args!("{name}: removed the release in the Vault")),
+            Err(why) => self.keep.log(format_args!(
                 "{name}: the release in the Vault stays there: {why}"
-            ));
+            )),
         }
     }
 

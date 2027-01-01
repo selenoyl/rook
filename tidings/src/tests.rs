@@ -8,7 +8,7 @@ use crate::service::{Question, Trouble};
 use crate::trade::{self, Offer};
 use crate::wire::{self, Address, Datagram, MAX_FRAME};
 use crate::{Answer, Host, MAX_ALLIES, Progress};
-use abi::{INTERFACE, Release, badge};
+use abi::{INTERFACE, Release, TICKS_PER_SECOND, badge};
 use drawbridge::resume::Caller;
 use drawbridge::{Code, SavedKey};
 use seal::package::write_seal;
@@ -16,7 +16,7 @@ use seal::{Kind, Manifest, image_hash};
 use std::sync::{Mutex, OnceLock};
 use vault::client::Ask;
 use vault::service::PART;
-use vault::testing::Disk;
+use vault::testing::{Disk, PASSWORD};
 use vault::{Area, Name};
 use world::{BAD, GOOD, HOSTILE, Machine, Rng, Rook, Script, Wire, run};
 
@@ -208,15 +208,9 @@ fn a_disk_that_is_formatted_meanwhile_gets_the_book() {
         castle_until_there_is_a_code(rook, "tower");
         rook.meet();
         assert_eq!(rook.shell().accept(), Ok(false));
-        rook.messenger
-            .borrow()
-            .files
-            .0
-            .instead(badge::SHELL)
-            .format()
-            .unwrap();
-        // With the next change to the book, and here that is a call.
-        assert_eq!(offer(rook), offered(OLD));
+        assert!(!rook.messenger.borrow_mut().book().unwrap().is_kept());
+        rook.vault().format(PASSWORD).unwrap();
+        rook.pause_for(2 * TICKS_PER_SECOND);
         rook.restart();
         assert_eq!(offer(rook), offered(OLD));
     };
@@ -228,6 +222,52 @@ fn a_disk_that_is_formatted_meanwhile_gets_the_book() {
         (machine(None, OLD), other),
     ];
     run(GOOD, 1, vec![], &machines);
+}
+
+#[test]
+fn while_the_vault_is_locked_a_machine_is_silent_and_knows_no_keys() {
+    let [one, other] = allies();
+    let asks: Script = &|rook| {
+        assert_eq!(offer(rook), offered(OLD));
+        rook.meet();
+        rook.meet();
+        // The line was still open, and it calls again too.
+        assert_eq!(offer(rook), Err(Trouble::NoAnswer));
+        rook.meet();
+        rook.meet();
+        assert_eq!(offer(rook), offered(OLD));
+        assert!(!rook.logged("forgot"));
+    };
+    let locks: Script = &|rook| {
+        rook.meet();
+        rook.vault().lock().unwrap();
+        rook.pause_for(2 * TICKS_PER_SECOND);
+        assert!(rook.logged("forgot everything"));
+        assert!(!rook.logged("out of reach"), "nothing is wrong");
+        let sent = frames(rook, 1);
+        rook.meet();
+        rook.meet();
+        assert_eq!(rook.shell().ally(0), Err(Trouble::Book));
+        assert_eq!(rook.shell().castle(named("bishop2")), Err(Trouble::Book));
+        assert_eq!(frames(rook, 1), sent);
+        rook.vault().unlock(PASSWORD).unwrap();
+        // At once, and not only after a while.
+        assert!(rook.shell().ally(0).unwrap().is_some());
+        rook.meet();
+    };
+    let machines = [
+        (machine(Some(&one), OLD), asks),
+        (machine(Some(&other), OLD), locks),
+    ];
+    run(GOOD, 1, vec![], &machines);
+}
+
+/// How many frames this machine has sent.
+fn frames(rook: &Rook, by: usize) -> usize {
+    rook.recorded()
+        .iter()
+        .filter(|(from, _)| *from == by)
+        .count()
 }
 
 /// How many frames of calls this machine has sent.

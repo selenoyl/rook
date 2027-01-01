@@ -44,11 +44,6 @@ fn main(_: u64) -> ! {
         let _ = user::log("the Round Table is malformed");
         user::exit(1)
     };
-    // Most often there is no wait. If there is, a person should know why
-    // they still see the loading screen.
-    if !files::answers(VAULT, 2 * TICKS_PER_SECOND) {
-        SCREEN.colored(DARK_GRAY, "Waiting for the disk...\n");
-    }
     let healer = Healer {
         files: VAULT,
         keep: Hands,
@@ -74,7 +69,8 @@ fn main(_: u64) -> ! {
             continue;
         };
         if question[..length] == *SHELL.name.as_bytes() {
-            update(&healer);
+            // Who the allies are is a secret once the Vault is locked.
+            user::without_a_trace(|| update(&healer));
         }
         // After an update, whoever asked isn't there any more.
         let _ = user::answer(&[]);

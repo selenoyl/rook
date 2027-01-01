@@ -20,6 +20,9 @@ pub const VAULT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vault.elf"));
 /// gabriel: the messenger, who drives the network card.
 pub const GABRIEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gabriel.elf"));
 
+/// porter: the one who sees what is typed, and asks for the password.
+pub const PORTER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/porter.elf"));
+
 /// raphael: the healer, who picks the version each updatable program runs.
 pub const RAPHAEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raphael.elf"));
 

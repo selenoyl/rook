@@ -12,6 +12,9 @@ It assumes the worst: a call through a pointer could go to any function whose
 address is taken. What it can't see is how often functions call themselves in
 a circle. Here only text formatting does, with small frames, and some room is
 left for that.
+
+It also checks that what is done without_a_trace (user/src/lib.rs) can't get
+further down the stack than what is wiped afterwards.
 """
 # The stacks are those of the tasks: each has one in ring 3, and a small one
 # for the Keep. The boot stack isn't checked, as every boot needs as much of
@@ -21,7 +24,7 @@ import subprocess
 import sys
 
 PROGRAMS = "target/x86_64-unknown-none/release"
-USERS = ["michael", "raphael", "gabriel", "vault", "shell", "check", "ward"]
+USERS = ["michael", "raphael", "gabriel", "vault", "porter", "shell", "check", "ward"]
 LAYOUT = open("keep/src/arch/layout.rs", encoding="utf-8").read()
 # Room that must stay free.
 USER_MARGIN, KEEP_MARGIN = 32 * 1024, 2 * 1024
@@ -91,8 +94,9 @@ def words(path):
     return found
 
 
-def deepest(path, entry):
-    """The most stack that `entry` can need, and the calls that get there."""
+def depths(path):
+    """The functions in an ELF file, and a way to tell the most stack that one of them
+    can need, and the calls that get there."""
     found = functions(path)
     numbers = words(path).union(*(f.names for f in found.values()))
     pointed_at = {at for at, f in found.items() if at in numbers and not NEVER_CALLED.match(f.name)}
@@ -109,7 +113,7 @@ def deepest(path, entry):
         known[at] = f.frame + below[0], [f] + below[1]
         return known[at]
 
-    return depth(next(at for at, f in found.items() if f.name == entry))
+    return found, depth
 
 
 def main():
@@ -117,17 +121,28 @@ def main():
     user, keep = size_of("USER_STACK_SIZE"), size_of("STACK_SIZE")
     # A fault in the middle of a call needs the Keep's stack a second time.
     checks = [(name, "_start", user - USER_MARGIN) for name in USERS] + [("keep", "isr_common", keep // 2 - KEEP_MARGIN)]
-    needs, failed = {}, False
+    needs, errands, failed = {}, 0, False
     for name, entry, room in checks:
-        needs[name], path = deepest(f"{PROGRAMS}/{name}", entry)
+        found, depth = depths(f"{PROGRAMS}/{name}")
+        needs[name], path = depth(next(at for at, f in found.items() if f.name == entry))
         if needs[name] > room or "-v" in sys.argv:
             failed |= needs[name] > room
             print(f"stack: {name} can need {needs[name]} bytes of stack, and may use {room}:")
             print("\n".join(f"    {f.frame:8} {f.name[:140]}" for f in path if f.frame >= 256))
+        for errand, wiped in ((at, f.frame) for at in found for f in found.values()
+                              if f.name == "user::scrub" and found[at].name.startswith("user::apart")):
+            errands += 1
+            used, _ = depth(errand)
+            if used > wiped or "-v" in sys.argv:
+                failed |= used > wiped
+                print(f"stack: an errand of {name}'s can use {used} bytes of stack, and then {wiped} are wiped")
+    if not errands:
+        sys.exit("stack: found nothing that is done without a trace")
     if failed:
         sys.exit(1)
     most = max(USERS, key=needs.get)
     print(f"stack: {most} can need the most, {needs[most] >> 10} of {user >> 10} KiB; the Keep {needs['keep']} of {keep} bytes")
+    print(f"stack: {errands} errands have to do with secrets, and nothing of them stays behind on a stack")
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ pub enum Key {
     Ctrl(u8),
     Enter,
     Backspace,
+    Tab,
     Up,
     Down,
 }
@@ -41,6 +42,8 @@ pub struct Keyboard {
     shift: bool,
     ctrl: bool,
     caps: bool,
+    /// Whether Caps Lock counts. Who types a password can't see that it is on.
+    pub heeds_caps: bool,
     extended: bool,
 }
 
@@ -53,6 +56,7 @@ impl Keyboard {
             shift: false,
             ctrl: false,
             caps: false,
+            heeds_caps: true,
             extended: false,
         }
     }
@@ -110,13 +114,15 @@ impl Keyboard {
 
     fn typed(&self, code: u8) -> Option<Key> {
         let at = usize::from(code);
+        let caps = self.caps && self.heeds_caps;
         let lower = LOWER.get(at).copied()?;
         match lower {
             0 => None,
             b'\n' => Some(Key::Enter),
             0x08 => Some(Key::Backspace),
+            b'\t' => Some(Key::Tab),
             c if c.is_ascii_lowercase() && self.ctrl => Some(Key::Ctrl(c)),
-            c if c.is_ascii_lowercase() && self.caps != self.shift => {
+            c if c.is_ascii_lowercase() && caps != self.shift => {
                 Some(Key::Char(c.to_ascii_uppercase()))
             }
             c if c.is_ascii_lowercase() => Some(Key::Char(c)),
@@ -127,11 +133,11 @@ impl Keyboard {
 }
 
 /// What each scancode types, plain and with Shift. 0 is a key that types
-/// nothing (a modifier, Esc, Tab).
+/// nothing (a modifier, or Esc).
 #[rustfmt::skip]
 const LOWER: [u8; 58] = [
     0, 0, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8',
-    b'9', b'0', b'-', b'=', 0x08, 0, b'q', b'w', b'e', b'r',
+    b'9', b'0', b'-', b'=', 0x08, b'\t', b'q', b'w', b'e', b'r',
     b't', b'y', b'u', b'i', b'o', b'p', b'[', b']', b'\n', 0,
     b'a', b's', b'd', b'f', b'g', b'h', b'j', b'k', b'l', b';',
     b'\'', b'`', 0, b'\\', b'z', b'x', b'c', b'v', b'b', b'n',
@@ -140,7 +146,7 @@ const LOWER: [u8; 58] = [
 #[rustfmt::skip]
 const UPPER: [u8; 58] = [
     0, 0, b'!', b'@', b'#', b'$', b'%', b'^', b'&', b'*',
-    b'(', b')', b'_', b'+', 0x08, 0, b'Q', b'W', b'E', b'R',
+    b'(', b')', b'_', b'+', 0x08, b'\t', b'Q', b'W', b'E', b'R',
     b'T', b'Y', b'U', b'I', b'O', b'P', b'{', b'}', b'\n', 0,
     b'A', b'S', b'D', b'F', b'G', b'H', b'J', b'K', b'L', b':',
     b'"', b'~', 0, b'|', b'Z', b'X', b'C', b'V', b'B', b'N',

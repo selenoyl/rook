@@ -1,16 +1,26 @@
 //! Make a disk image with a Vault on it, for a virtual machine:
 //!
-//!     mkvault IMAGE [AREA/NAME=FILE]...
+//!     mkvault [--quick] IMAGE PASSWORD [AREA/NAME=FILE]...
 //!
 //! It holds a few files to look at, and then whatever files are given, each
 //! put into an area under a name. This is the same code that Rook runs, so
 //! the image is what Rook itself would have written.
+//!
+//! A `--quick` one is for tests only. It opens at once, as it takes little
+//! memory to try a password, and its keys are the same each time, so a test
+//! can look for them where they shouldn't be.
 
 use std::error::Error;
-use vault::{Area, BLOCK, BlockDevice, Name, Vault};
+use std::io::Read;
+use std::sync::atomic::{AtomicU8, Ordering};
+use vault::{Area, BLOCK, BlockDevice, Locksmith, Name, Vault};
 
 /// 4 MiB.
 const BLOCKS: usize = 8192;
+
+/// The memory it takes to try a password, in KiB: as much as in Rook.
+const MEMORY: usize = 64 * 1024;
+const QUICK: usize = 32;
 
 /// What each image ships with.
 const FILES: [(&str, &str); 3] = [
@@ -57,13 +67,36 @@ fn save(
     vault.commit(image, 0)
 }
 
+/// Random numbers from the computer that makes the image.
+fn random() -> Option<[u8; 32]> {
+    let mut bytes = [0; 32];
+    let mut source = std::fs::File::open("/dev/urandom").ok()?;
+    source.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Not random at all. What comes first is the key to all others: the hash of
+/// a zero.
+fn known() -> Option<[u8; 32]> {
+    static DRAWN: AtomicU8 = AtomicU8::new(0);
+    Some(crypto::sha256(&[DRAWN.fetch_add(1, Ordering::Relaxed)]))
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args().skip(1);
-    let out = args
-        .next()
-        .ok_or("usage: mkvault IMAGE [AREA/NAME=FILE]...")?;
+    const USAGE: &str = "usage: mkvault [--quick] IMAGE PASSWORD [AREA/NAME=FILE]...";
+    let mut args = std::env::args().skip(1).peekable();
+    let quick = args.next_if(|arg| arg == "--quick").is_some();
+    let (out, password) = args.next().zip(args.next()).ok_or(USAGE)?;
     let mut image = Image(vec![[0; BLOCK]; BLOCKS]);
-    let mut vault = Vault::format(&mut image)?;
+    let (random, memory): (vault::Random, _) = match quick {
+        true => (known, QUICK),
+        false => (random, MEMORY),
+    };
+    let mut smith = Locksmith {
+        random,
+        memory: &mut vec![[0; _]; memory],
+    };
+    let (mut vault, spare) = Vault::format(&mut image, password.as_bytes(), &mut smith)?;
     for (name, text) in FILES {
         save(&mut vault, &mut image, Area::Home, name, text.as_bytes())?;
     }
@@ -76,6 +109,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         save(&mut vault, &mut image, area, name, &bytes).map_err(|e| format!("{place}: {e}"))?;
     }
     std::fs::write(&out, image.0.as_flattened())?;
-    println!("{out}: a Vault with {} files", vault.files().count());
+    println!(
+        "{out}: a Vault with {} files. Its spare key is {spare}",
+        vault.files().count()
+    );
     Ok(())
 }

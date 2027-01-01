@@ -194,9 +194,9 @@ fn message_room(address: u64, size: u64) -> Result<Span, Error> {
 /// Console Writ. What the screen says is what a person trusts, so no other
 /// task may write there.
 fn print(handle: u64, address: u64, length: u64) -> u64 {
-    if !sched::console_allows(handle) {
+    let Some((task, _)) = sched::running_task().filter(|_| sched::console_allows(handle)) else {
         return Error::BadCapability.to_raw();
-    }
+    };
     if length > MAX_PRINT {
         return Error::TooLong.to_raw();
     }
@@ -206,7 +206,9 @@ fn print(handle: u64, address: u64, length: u64) -> u64 {
     let mut buffer = [0u8; MAX_PRINT as usize];
     let bytes = &mut buffer[..length as usize];
     cpu::copy_from_user(bytes, address);
-    let (cols, rows) = crate::screen::console_write(bytes);
+    let (cols, rows) = crate::screen::console_write(task, bytes);
+    // It may have been a password, as some want to see what they type.
+    crypto::wipe(bytes);
     (cols as u64) << 32 | rows as u64
 }
 
@@ -316,8 +318,11 @@ fn random(address: u64, length: u64) -> u64 {
     }
     let mut buffer = [0u8; MAX_RANDOM as usize];
     let slice = &mut buffer[..length as usize];
-    crate::random::fill(slice);
+    if !crate::random::fill(slice) {
+        return Error::NoRandom.to_raw();
+    }
     cpu::copy_to_user(address, slice);
+    crypto::wipe(&mut buffer);
     0
 }
 

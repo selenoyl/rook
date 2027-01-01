@@ -319,6 +319,11 @@ impl Host for Card<'_> {
     fn log(&self, line: Arguments) {
         self.log.borrow_mut().push(line.to_string());
     }
+
+    /// Here the messenger goes on, to show that it knows nothing any more.
+    fn forget(&mut self) {
+        self.log(format_args!("forgot everything"));
+    }
 }
 
 /// A machine that is on.
@@ -357,6 +362,11 @@ impl<'a> Rook<'a> {
     /// Gabriel, as the shell sees him.
     pub fn shell(&self) -> Client<Program<'_, 'a>> {
         self.program(badge::SHELL)
+    }
+
+    /// The Vault, as the porter sees it.
+    pub fn vault(&self) -> vault::client::Client<Asking> {
+        self.messenger.borrow().files.0.instead(badge::PORTER)
     }
 
     /// Gabriel, as Raphael sees him.

@@ -24,8 +24,9 @@ use crate::arch::paging::{
 
 /// The most loadable segments the loader will read from one program.
 const MAX_SEGMENTS: u16 = 16;
-/// The most memory one segment may span, a guard against a wild `p_memsz`.
-const MAX_SEGMENT: u64 = 16 * 1024 * 1024;
+/// The most memory one segment may span, a guard against a wild `p_memsz`. A
+/// program can't have more than the frames set aside for it anyway.
+const MAX_SEGMENT: u64 = 128 * 1024 * 1024;
 
 const ELF_HEADER: usize = 64;
 const PH_ENTRY: usize = 56;

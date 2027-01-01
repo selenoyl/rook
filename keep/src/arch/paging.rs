@@ -94,6 +94,11 @@ fn write(table: u64, i: u64, value: u64) {
     unsafe { entry_ptr(table, i).write_volatile(value) }
 }
 
+/// Fill all the frames in `frames` with zeros. Nothing may be using them.
+pub fn wipe(frames: &mut impl FrameSource) {
+    while zeroed_frame(frames).is_ok() {}
+}
+
 /// A frame from `frames`, filled with zeros.
 fn zeroed_frame(frames: &mut impl FrameSource) -> Result<u64, MapError> {
     let frame = frames.frame().ok_or(MapError::OutOfFrames)?;

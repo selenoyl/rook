@@ -17,6 +17,7 @@ pub mod ata;
 pub mod console;
 pub mod files;
 pub mod ne2000;
+pub mod porter;
 pub mod ps2;
 pub mod round_table;
 pub mod tulip;
@@ -253,6 +254,29 @@ pub fn random(buf: &mut [u8]) -> Result<(), Refused> {
         call(call::RANDOM, [address, length])?;
     }
     Ok(())
+}
+
+/// Do something that has to do with a secret, and then overwrite the part of
+/// the stack that it used. What was in memory for a moment only is easily left
+/// behind there.
+pub fn without_a_trace<R>(errand: impl FnOnce() -> R) -> R {
+    let result = apart(errand);
+    scrub();
+    result
+}
+
+/// The errand gets a part of the stack for itself, as whatever the compiler
+/// makes of it stays below the caller's own part.
+#[inline(never)]
+fn apart<R>(errand: impl FnOnce() -> R) -> R {
+    errand()
+}
+
+/// Overwrite the unused part of the stack, as far as an errand can have got:
+/// tools/stack.py checks that this is enough.
+#[inline(never)]
+fn scrub() {
+    crypto::wipe(&mut [0u64; 256 * 1024 / 8]);
 }
 
 #[panic_handler]

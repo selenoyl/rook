@@ -10,8 +10,9 @@ system are named for angels.
 | **Michael** | the supervisor | watches other tasks and brings them back when they fall |
 | **Raphael** | the healer | picks the release a program runs, gets newer ones from allies, and goes back if one doesn't work |
 | **Gabriel** | the messenger | drives the network card, and speaks to this Rook's allies and to nobody else |
-| **The Vault** | storage | drives the disk and keeps files on it, through power cuts too |
-| **The shell** | the console | the keyboard and the screen, for a person |
+| **The Vault** | storage | drives the disk and keeps files on it, encrypted, and through power cuts too |
+| **The porter** | the keyboard | sees what is typed, and opens the Vault to whoever knows its password |
+| **The shell** | the console | commands on the screen, for a person |
 
 ## Michael: the supervisor
 
@@ -21,7 +22,8 @@ Michael watches over the other angels. For each he holds a **Restart Writ**,
 which lets him see how it is doing and have the Keep start it afresh when it
 falls. That is how the shell comes back. An angel that keeps
 falling rests a little longer each time, so that it can't take up the whole
-machine.
+machine. One that had secrets in its memory can also ask to start over, to be rid
+of them. That is no fall.
 
 He also keeps the angel list: who stands watch, in what role, and how often
 each has fallen. `angels` in the shell asks him for it.
@@ -32,15 +34,16 @@ each has fallen. `angels` in the shell asks him for it.
 
 ![The shell](images/shell.png)
 
-The shell holds six Writs: one for the keyboard's ports, one for the screen,
-and one each to ask Michael, Raphael, Gabriel and the Vault. `help` lists its
-commands. Up and Down recall earlier lines, Ctrl-C drops a line, and Ctrl-L
-clears the screen.
+The shell holds six Writs: one for the screen, and one each to ask the porter,
+Michael, Raphael, Gabriel and the Vault. `help` lists its commands. Up and Down
+recall earlier lines, Ctrl-C drops a line, and Ctrl-L clears the screen.
 
 `files`, `read`, `write` and `remove` work on your files in the Vault. `write
 notes` takes the lines you type until one that is only a dot. `disk` says what
-the disk holds, and `format` makes a blank one a Vault. Without a disk, the
-rest of the shell works as it does with one.
+the disk holds, and `format` makes a blank one a Vault, with a password. `lock`
+locks it, `password` changes the password, and `spare` makes a new spare key. These
+four are up to the porter, as they take a password, and the shell never sees one.
+Without a disk, the rest of the shell works as it does with one.
 
 `castle`, `allies` and `forget` are about the Rooks that this one trusts, and
 `update` gets a newer release from one of them. Without a network card that
@@ -48,6 +51,24 @@ Rook can drive, they say so.
 
 `crash` brings the shell down with a real fault. The Keep ends that one task,
 Michael sees it fall, and a moment later you have a fresh prompt.
+
+## The porter: the keyboard, and the password
+
+<sub>`user/src/bin/porter.rs`, `user/src/ps2.rs`</sub>
+
+![Rook asks for the password](images/password.png)
+
+The porter is named for the one in John 10:3, who opens to the shepherd. He holds
+the Writ for the keyboard, so no other program can listen in on it. When there is a
+Vault, he asks for its password below the crest. Until he has it, no shell starts,
+and no other program hears of a key that is pressed.
+
+What you type shows as stars, or as it is after Tab. Caps Lock doesn't count, as
+you couldn't see that it is on. The spare key works in place of the password. After
+the third wrong try, whoever guesses has to wait, and longer each time.
+
+While the Vault is open, he hands the keys on to the shell. [How the password
+protects the disk, and from what it doesn't →](security.md#the-disk-and-its-password)
 
 ## Raphael: sealed updates
 
@@ -91,9 +112,9 @@ What it doesn't do yet, plainly:
   the boot image, and nothing checks that image.
 - The Table is a development one, whose secrets are public. So for now anyone can
   seal a release, and a bad ally could pass it on.
-- The ledger is a file on the disk. Whoever can write to the disk from outside
-  Rook can turn it back, and so can a new disk. It takes special hardware to
-  prevent that.
+- The ledger is a file in the Vault. Nobody can change it without the password, but
+  whoever has the disk can put back an older state of all of it, or a blank one. It
+  takes special hardware to prevent that.
 - An approval says when it expires, but Rook doesn't know what day it is.
 - The Keep takes Raphael's word. Checking seals is his job, and he alone holds
   the Writ, but the Keep doesn't check them itself.
@@ -115,6 +136,10 @@ a checksum and a generation number, so one cut short counts as never written. A
 test cuts the power at every moment of a busy run, and another does it to a
 whole machine.
 
+**Nobody reads the disk without the password.** The files are encrypted, and so are
+their names, and a change from outside is noticed. While the Vault is locked, it
+tells every program just that. [More on that →](security.md#the-disk-and-its-password)
+
 **The disk is untrusted.** All of the directory is checked before any of it is
 used. A disk that holds something else is never written to, and can't be
 formatted either. That takes a blank one.
@@ -130,7 +155,8 @@ asking, and the files are divided into areas:
 | `keys` | Gabriel | who this machine is, and whom it knows |
 
 A Vault has room for 256 files, with names of up to 32 characters and no
-folders. Nothing on the disk is encrypted yet.
+folders. Disks from Rook 0.11 and before weren't encrypted. This one says so, and
+leaves them as they are, so the older Rook can still read them.
 
 ## Gabriel: allies, and nobody else
 
@@ -157,6 +183,10 @@ is while you have it castle.
 that get lost, come twice, or overtake each other. The network in the tests does
 one of these to every fourth packet, and an update still takes only seconds.
 
+**Locked means silent.** What he knows of this machine and its allies is in the
+Vault. Until that is open he has no keys, and when it is locked he starts over and
+forgets them, so then he doesn't answer even an ally.
+
 **Little to take over.** Gabriel is a program like any other. He can drive the
 card, and reach his own part of the Vault and the releases that he passes on, and
 nothing else. What he hands to Raphael is checked like anything from outside. If
@@ -174,8 +204,6 @@ What he doesn't do yet, plainly:
   internet.
 - All they do for each other is pass on updates. There are no messages and no
   files yet.
-- This machine's secret and the keys for its allies are on the disk, and nothing
-  there is encrypted. Whoever holds the disk has them.
 - Someone who recorded a call that nobody answered can play it back. The reply
   tells them that a Rook is there, and they can keep a call from coming through.
   They can't take part in one.

@@ -209,6 +209,10 @@ fn has_rdseed() -> bool {
     cpuid_leaf7().0 & CPUID_RDSEED != 0
 }
 
+/// What some processors say again and again, once they have been asleep, when
+/// they are asked for a random number.
+const STUCK: u64 = u64::MAX;
+
 /// One 64-bit value from RDRAND, or None if it did not succeed in a bounded
 /// number of tries.
 fn rdrand64() -> Option<u64> {
@@ -220,7 +224,7 @@ fn rdrand64() -> Option<u64> {
         unsafe {
             asm!("rdrand {v}", "setc {c}", v = out(reg) value, c = out(reg_byte) ok, options(nostack));
         }
-        if ok != 0 {
+        if ok != 0 && value != STUCK {
             return Some(value);
         }
     }
@@ -238,41 +242,25 @@ fn rdseed64() -> Option<u64> {
         unsafe {
             asm!("rdseed {v}", "setc {c}", v = out(reg) value, c = out(reg_byte) ok, options(nostack));
         }
-        if ok != 0 {
+        if ok != 0 && value != STUCK {
             return Some(value);
         }
     }
     None
 }
 
-/// Fill `words` from the CPU's hardware random generator, preferring RDSEED
-/// over RDRAND. Returns the source's name, or None if the CPU has neither
-/// or a draw kept failing.
+/// Fill `words` from the CPU's hardware random generator: from RDSEED, or if
+/// it has none or that runs dry, from RDRAND. Returns the source's name, or
+/// None if neither gives any.
 pub fn hardware_random(words: &mut [u64]) -> Option<&'static str> {
-    let (source, draw): (&str, fn() -> Option<u64>) = if has_rdseed() {
-        ("RDSEED", rdseed64)
-    } else if has_rdrand() {
-        ("RDRAND", rdrand64)
-    } else {
-        return None;
+    let mut fill_from = |draw: fn() -> Option<u64>| {
+        let mut words = words.iter_mut();
+        words.all(|word| draw().inspect(|value| *word = *value).is_some())
     };
-    for word in words.iter_mut() {
-        *word = draw()?;
+    if has_rdseed() && fill_from(rdseed64) {
+        return Some("RDSEED");
     }
-    Some(source)
-}
-
-/// The CPU timestamp counter, a fallback entropy mix when there is no
-/// hardware random generator.
-pub fn timestamp() -> u64 {
-    let lo: u32;
-    let hi: u32;
-    // SAFETY: RDTSC reads the timestamp counter into edx:eax and touches no
-    // memory; it exists on every 64-bit CPU.
-    unsafe {
-        asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
-    }
-    (u64::from(hi) << 32) | u64::from(lo)
+    (has_rdrand() && fill_from(rdrand64)).then_some("RDRAND")
 }
 
 /// Which walls between ring 0 and ring 3 the Keep turned on.

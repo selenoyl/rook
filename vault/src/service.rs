@@ -5,18 +5,19 @@
 //! [`Error`], and then what was asked for. Whoever asks is known by the badge
 //! the Keep put on their Writ, and [`may`] says what each is allowed.
 
-use crate::{Area, BlockDevice, Error, File, MAX_NAME, Name, Vault};
+use crate::{Area, BlockDevice, DATA, Error, File, Locksmith, MAX_NAME, Name, Vault};
 use abi::badge;
 use gatehouse::{Reader, Writer};
 
 /// The longest question and the longest answer.
 pub const MAX_MESSAGE: usize = abi::MAX_MESSAGE as usize;
-/// How much of a file to send or ask for at once: a whole number of blocks
-/// that fits in a message with the fields around it.
-pub const PART: usize = 15 * crate::BLOCK;
+/// How much of a file to send or ask for at once: what a whole number of
+/// blocks hold, and it fits in a message with the fields around it.
+pub const PART: usize = 16 * DATA;
 
-/// Something asked of the Vault. Names are a length byte and the name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Something asked of the Vault. Names and passwords are a length byte and
+/// then the text. It can't be printed, as it may hold a password.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Question<'a> {
     /// What the disk holds. Answer: an [`Info`].
     Info,
@@ -47,7 +48,7 @@ pub enum Question<'a> {
         name: Name,
         length: u64,
     },
-    /// The next part of it. Every part but the last is whole blocks.
+    /// The next part of it. Every part but the last is a multiple of `DATA`.
     Put {
         offset: u64,
         part: &'a [u8],
@@ -58,8 +59,27 @@ pub enum Question<'a> {
         area: Area,
         name: Name,
     },
-    /// Make the blank disk a Vault.
-    Format,
+    /// Make the blank disk a Vault with this password. Answer: its spare key.
+    Format {
+        password: &'a [u8],
+    },
+    /// Open the Vault with its password or its spare key.
+    Unlock {
+        password: &'a [u8],
+    },
+    /// Forget every key, until someone unlocks it again. Files that are
+    /// arriving are dropped.
+    Lock,
+    /// Give the Vault another password.
+    SetPassword {
+        old: &'a [u8],
+        new: &'a [u8],
+    },
+    /// Make a new spare key, and have the old one open nothing any more.
+    /// Answer: the new one.
+    NewSpare {
+        password: &'a [u8],
+    },
 }
 
 impl<'a> Question<'a> {
@@ -71,6 +91,10 @@ impl<'a> Question<'a> {
             let name = name.as_bytes();
             out.put(&[kind, area as u8, u8::try_from(name.len()).ok()?])?;
             out.put(name)
+        };
+        let secret = |out: &mut Writer, password: &[u8]| {
+            out.put(&[u8::try_from(password.len()).ok()?])?;
+            out.put(password)
         };
         match self {
             Question::Info => out.put(&[0])?,
@@ -102,7 +126,24 @@ impl<'a> Question<'a> {
             }
             Question::Commit => out.put(&[6])?,
             Question::Remove { area, name } => named(&mut out, 7, *area, name)?,
-            Question::Format => out.put(&[8])?,
+            Question::Format { password } => {
+                out.put(&[8])?;
+                secret(&mut out, password)?;
+            }
+            Question::Unlock { password } => {
+                out.put(&[9])?;
+                secret(&mut out, password)?;
+            }
+            Question::Lock => out.put(&[10])?,
+            Question::SetPassword { old, new } => {
+                out.put(&[11])?;
+                secret(&mut out, old)?;
+                secret(&mut out, new)?;
+            }
+            Question::NewSpare { password } => {
+                out.put(&[12])?;
+                secret(&mut out, password)?;
+            }
         }
         Some(out.used())
     }
@@ -115,6 +156,10 @@ impl<'a> Question<'a> {
         let name = |from: &mut Reader| {
             let length = from.u8()?;
             Name::new(from.slice(length.into())?).ok()
+        };
+        let secret = |from: &mut Reader<'a>| {
+            let length = from.u8()?;
+            from.slice(length.into())
         };
         let question = match kind {
             0 => Question::Info,
@@ -147,7 +192,20 @@ impl<'a> Question<'a> {
                 area: area(&mut from)?,
                 name: name(&mut from)?,
             },
-            8 => Question::Format,
+            8 => Question::Format {
+                password: secret(&mut from)?,
+            },
+            9 => Question::Unlock {
+                password: secret(&mut from)?,
+            },
+            10 => Question::Lock,
+            11 => Question::SetPassword {
+                old: secret(&mut from)?,
+                new: secret(&mut from)?,
+            },
+            12 => Question::NewSpare {
+                password: secret(&mut from)?,
+            },
             _ => return None,
         };
         from.end()?;
@@ -226,6 +284,15 @@ fn may(who: u64, area: Area, change: bool) -> bool {
     }
 }
 
+/// Whether the program with this badge may lock the Vault and change how it
+/// opens. Only the porter may, as he is the one who sees passwords.
+fn keeps_the_key(who: u64) -> Result<(), Error> {
+    match who {
+        badge::PORTER => Ok(()),
+        _ => Err(Error::NotAllowed),
+    }
+}
+
 /// Which upload belongs to the program with this badge.
 fn upload_of(who: u64) -> Result<usize, Error> {
     match who {
@@ -238,23 +305,24 @@ fn upload_of(who: u64) -> Result<usize, Error> {
 }
 
 /// The Vault, answering questions.
-pub struct Service<D> {
+pub struct Service<'a, D> {
     disk: Option<D>,
-    /// The Vault on the disk, or why there is none.
+    /// The Vault on the disk, or why it isn't open.
     vault: Result<Vault, Error>,
+    smith: Locksmith<'a>,
 }
 
-impl<D: BlockDevice> Service<D> {
-    /// Open the Vault on `disk`, if there is a disk.
-    pub fn new(mut disk: Option<D>) -> Service<D> {
-        let vault = match &mut disk {
-            Some(disk) => Vault::open(disk),
-            None => Err(Error::NoDisk),
-        };
-        Service { disk, vault }
+impl<'a, D: BlockDevice> Service<'a, D> {
+    /// See what is on `disk`, if there is a disk.
+    pub fn new(mut disk: Option<D>, smith: Locksmith<'a>) -> Service<'a, D> {
+        let vault = Err(match &mut disk {
+            Some(disk) => Vault::look(disk),
+            None => Error::NoDisk,
+        });
+        Service { disk, vault, smith }
     }
 
-    /// The Vault, or why there is none.
+    /// The Vault, or why it isn't open.
     pub fn vault(&self) -> Result<&Vault, Error> {
         self.vault.as_ref().map_err(|&e| e)
     }
@@ -279,7 +347,18 @@ impl<D: BlockDevice> Service<D> {
     }
 
     fn carry_out(&mut self, who: u64, question: Question, out: &mut Writer) -> Result<(), Error> {
-        let disk = self.disk.as_mut().ok_or(Error::NoDisk)?;
+        let Service { disk, vault, smith } = self;
+        let disk = disk.as_mut().ok_or(Error::NoDisk)?;
+        // A disk that failed before may be well again. To see that may take
+        // long, so not every question is worth it.
+        match vault {
+            Err(why @ Error::Device) if question == Question::Info => *why = Vault::look(disk),
+            Ok(vault) if !vault.is_settled() => match question {
+                Question::Info => vault.settle(disk)?,
+                _ => return Err(Error::Device),
+            },
+            _ => {}
+        }
         let allow = |area: Area, change: bool| {
             may(who, area, change)
                 .then_some(())
@@ -289,19 +368,15 @@ impl<D: BlockDevice> Service<D> {
         let mut put = |bytes: &[u8]| out.put(bytes).ok_or(Error::BadQuestion);
         match question {
             Question::Info => {
-                // A disk that failed before may be well again.
-                if matches!(self.vault, Err(Error::Device)) {
-                    self.vault = Vault::open(disk);
-                }
-                let vault = self.vault.as_ref().map_err(|&e| e)?;
-                let bytes = |blocks: u64| blocks.saturating_mul(crate::BLOCK as u64);
+                let vault = vault.as_ref().map_err(|e| *e)?;
+                let bytes = |blocks: u64| blocks.saturating_mul(DATA as u64);
                 put(&bytes(vault.capacity()).to_le_bytes())?;
                 put(&bytes(vault.free_blocks()).to_le_bytes())?;
                 put(&(vault.files().count() as u64).to_le_bytes())
             }
             Question::List { area, from } => {
                 allow(area, false)?;
-                let vault = self.vault.as_ref().map_err(|&e| e)?;
+                let vault = vault.as_ref().map_err(|e| *e)?;
                 for (next, file) in (1..).zip(vault.entries()).skip(from.into()) {
                     let Some(File { name, length, .. }) = file.filter(|f| f.area == area) else {
                         continue;
@@ -315,7 +390,7 @@ impl<D: BlockDevice> Service<D> {
             }
             Question::Find { area, name } => {
                 allow(area, false)?;
-                let vault = self.vault.as_ref().map_err(|&e| e)?;
+                let vault = vault.as_ref().map_err(|e| *e)?;
                 let file = vault.find(area, &name)?;
                 put(&file.length.to_le_bytes())?;
                 put(&file.stamp.to_le_bytes())
@@ -328,7 +403,7 @@ impl<D: BlockDevice> Service<D> {
                 length,
             } => {
                 allow(area, false)?;
-                let vault = self.vault.as_ref().map_err(|&e| e)?;
+                let vault = vault.as_ref().map_err(|e| *e)?;
                 let file = vault.find(area, &name)?;
                 if file.stamp != stamp {
                     return Err(Error::Changed);
@@ -341,48 +416,80 @@ impl<D: BlockDevice> Service<D> {
             }
             Question::Begin { area, name, length } => {
                 allow(area, true)?;
-                let vault = self.vault.as_mut().map_err(|e| *e)?;
+                let vault = vault.as_mut().map_err(|e| *e)?;
                 vault.begin(upload_of(who)?, area, &name, length)
             }
             Question::Put { offset, part } => {
-                let vault = self.vault.as_mut().map_err(|e| *e)?;
+                let vault = vault.as_mut().map_err(|e| *e)?;
                 vault.put(disk, upload_of(who)?, offset, part)
             }
             Question::Commit => {
-                let vault = self.vault.as_mut().map_err(|e| *e)?;
-                let result = vault.commit(disk, upload_of(who)?);
-                self.settle(result)
+                let vault = vault.as_mut().map_err(|e| *e)?;
+                vault.commit(disk, upload_of(who)?)
             }
             Question::Remove { area, name } => {
                 allow(area, true)?;
-                let vault = self.vault.as_mut().map_err(|e| *e)?;
-                let result = vault.remove(disk, area, &name);
-                self.settle(result)
+                let vault = vault.as_mut().map_err(|e| *e)?;
+                vault.remove(disk, area, &name)
             }
-            Question::Format => {
-                // Only for a person to decide.
-                if who != badge::SHELL {
-                    return Err(Error::NotAllowed);
+            Question::Format { password } => {
+                keeps_the_key(who)?;
+                match Vault::format(disk, password, smith) {
+                    Ok((new, spare)) => {
+                        *vault = Ok(new);
+                        put(spare.as_bytes())
+                    }
+                    Err(why) => {
+                        if why == Error::Device {
+                            *vault = Err(Vault::look(disk));
+                        }
+                        Err(why)
+                    }
                 }
-                self.vault = Ok(Vault::format(disk)?);
+            }
+            Question::Unlock { password } => {
+                keeps_the_key(who)?;
+                if !matches!(vault, Err(Error::Locked)) {
+                    return Err(Error::BadQuestion);
+                }
+                match Vault::open(disk, password, smith) {
+                    Ok(open) => *vault = Ok(open),
+                    Err(why) => {
+                        // No other password will do any better. After all
+                        // else it stays locked.
+                        if matches!(why, Error::Altered | Error::Damaged) {
+                            *vault = Err(why);
+                        }
+                        return Err(why);
+                    }
+                }
                 Ok(())
             }
+            Question::Lock => {
+                keeps_the_key(who)?;
+                if vault.is_ok() {
+                    *vault = Err(Error::Locked);
+                }
+                Ok(())
+            }
+            Question::SetPassword { old, new } => {
+                keeps_the_key(who)?;
+                let vault = vault.as_mut().map_err(|e| *e)?;
+                vault.recognizes(old, smith)?;
+                vault.set_password(disk, new, smith)
+            }
+            Question::NewSpare { password } => {
+                keeps_the_key(who)?;
+                let vault = vault.as_mut().map_err(|e| *e)?;
+                vault.recognizes(password, smith)?;
+                put(vault.new_spare(disk, smith)?.as_bytes())
+            }
         }
-    }
-
-    /// If the disk failed in the middle of a change, see what it holds now.
-    fn settle(&mut self, result: Result<(), Error>) -> Result<(), Error> {
-        if result == Err(Error::Device)
-            && let Some(disk) = &mut self.disk
-        {
-            self.vault = Vault::open(disk);
-        }
-        result
     }
 }
 
 #[cfg(test)]
-impl<D> Service<D> {
+impl<D> Service<'_, D> {
     pub fn into_disk(self) -> Option<D> {
         self.disk
     }

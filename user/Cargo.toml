@@ -39,6 +39,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "porter"
+test = false
+bench = false
+
+[[bin]]
 name = "raphael"
 test = false
 bench = false

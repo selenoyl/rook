@@ -8,15 +8,17 @@
 //! has been. The design doc budgets that audit.
 //!
 //! What's here: SHA-256/512, SHA-3 and SHAKE, HMAC over both, HKDF,
-//! ChaCha20, Poly1305 and the ChaCha20-Poly1305 AEAD; X25519 key exchange
-//! and Ed25519 signatures; and the post-quantum trio ML-KEM (key
-//! encapsulation), ML-DSA and SLH-DSA (signatures). Drawbridge's session
-//! protocol is built from these.
+//! ChaCha20, Poly1305 and the ChaCha20-Poly1305 AEAD; Argon2id, for keys that
+//! come from a password; X25519 key exchange and Ed25519 signatures; and the
+//! post-quantum trio ML-KEM (key encapsulation), ML-DSA and SLH-DSA
+//! (signatures). Drawbridge's sessions and the Vault are built from these.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 mod aead;
+mod argon2;
+mod blake2b;
 mod chacha;
 mod ed25519;
 mod field25519;
@@ -32,6 +34,7 @@ mod slhdsa;
 mod x25519;
 
 pub use aead::{aead_open, aead_seal, ct_eq};
+pub use argon2::{Argon2Block, Argon2Cost, argon2id};
 pub use chacha::chacha20_xor;
 pub use ed25519::{public_key, sign, verify};
 pub use hkdf::{derive_key_sha512, expand_sha256, expand_sha512, extract_sha256, extract_sha512};
@@ -53,6 +56,14 @@ pub use slhdsa::{
 };
 pub use x25519::{x25519, x25519_base};
 
+/// Overwrite a secret that isn't needed any more. The compiler is told that
+/// somebody may look at it afterwards, so it doesn't leave this out. Copies
+/// that it made itself, in registers or on the stack, are out of reach.
+pub fn wipe<T: Copy + Default>(secret: &mut [T]) {
+    secret.fill(T::default());
+    core::hint::black_box(secret);
+}
+
 /// The RFC 8439 sample message, used by two of the vectors (§2.4.2, §2.8).
 const SAMPLE: &[u8; 114] =
     b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
@@ -69,6 +80,7 @@ pub fn self_test() -> bool {
         && chacha_ok()
         && poly1305_ok()
         && aead_ok()
+        && argon2_ok()
         && x25519_ok()
         && ed25519_ok()
         && mlkem_ok()
@@ -388,9 +400,41 @@ fn aead_ok() -> bool {
     !aead_open(&key, &nonce, &aad, &mut ct, &bad) && ct == want_ct
 }
 
+/// Argon2id, RFC 9106 §5.3, and with it BLAKE2b.
+fn argon2_ok() -> bool {
+    let want = [
+        0x0d, 0x64, 0x0d, 0xf5, 0x8d, 0x78, 0x76, 0x6c, 0x08, 0xc0, 0x37, 0xa3, 0x4a, 0x8b, 0x53,
+        0xc9, 0xd0, 0x1e, 0xf0, 0x45, 0x2d, 0x75, 0xb6, 0x5e, 0xb5, 0x25, 0x20, 0xe9, 0x6b, 0x01,
+        0xe6, 0x59,
+    ];
+    let cost = Argon2Cost {
+        memory: 32,
+        passes: 3,
+        lanes: 4,
+    };
+    let mut memory = [[0; 128]; 32];
+    let mut key = [0; 32];
+    argon2id(
+        &[1; 32],
+        &[2; 16],
+        &[3; 8],
+        &[4; 12],
+        cost,
+        &mut memory,
+        &mut key,
+    ) && key == want
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bytes from their hex digits.
+    pub fn hex(text: &str) -> Vec<u8> {
+        let pairs = text.as_bytes().chunks(2);
+        let byte = |pair| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap();
+        pairs.map(byte).collect()
+    }
 
     #[test]
     fn known_answer_vectors() {
@@ -459,29 +503,17 @@ mod tests {
         assert_eq!(&a[..32], &b[..]);
     }
 
-    fn hex(s: &str) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap_or(0);
-        }
-        out
+    fn hex32(text: &str) -> [u8; 32] {
+        hex(text).try_into().unwrap()
     }
 
     #[test]
     fn x25519_rfc7748_vector() {
         // RFC 7748 §5.2, first test vector.
-        let scalar = hex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
-        let u = hex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
-        let want = hex("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+        let scalar = hex32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+        let u = hex32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+        let want = hex32("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
         assert_eq!(x25519(&scalar, &u), want);
-    }
-
-    fn hex64(s: &str) -> [u8; 64] {
-        let mut out = [0u8; 64];
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap_or(0);
-        }
-        out
     }
 
     #[test]
@@ -519,13 +551,14 @@ mod tests {
     #[test]
     fn ed25519_rfc8032_test2_and_tamper() {
         // RFC 8032 §7.1, test 2 (one-byte message 0x72).
-        let sk = hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
-        let pk = hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+        let sk = hex32("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+        let pk = hex32("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
         let msg = [0x72u8];
-        let sig = hex64(concat!(
+        let sig = hex(concat!(
             "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da",
             "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
         ));
+        let sig: [u8; 64] = sig.try_into().unwrap();
         assert_eq!(public_key(&sk), pk);
         assert_eq!(sign(&sk, &msg), sig);
         assert!(verify(&pk, &msg, &sig));
@@ -540,11 +573,11 @@ mod tests {
     #[test]
     fn x25519_rfc7748_diffie_hellman() {
         // RFC 7748 §6.1: both sides derive the same shared secret.
-        let alice_sk = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
-        let alice_pk = hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
-        let bob_sk = hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
-        let bob_pk = hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
-        let shared = hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+        let alice_sk = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let alice_pk = hex32("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        let bob_sk = hex32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+        let bob_pk = hex32("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let shared = hex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
 
         assert_eq!(x25519_base(&alice_sk), alice_pk);
         assert_eq!(x25519_base(&bob_sk), bob_pk);

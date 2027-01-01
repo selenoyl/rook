@@ -10,6 +10,7 @@
 use crate::arch::display::{self, HEIGHT, WIDTH};
 use crate::arch::sync::Exclusive;
 use crate::arch::vga;
+use crate::banner;
 use crate::bootinfo::Framebuffer;
 use abi::console;
 use core::ops::Range;
@@ -60,6 +61,9 @@ pub struct Screen {
     /// Whether a program has the screen, for its console. Until then it is
     /// the Keep's own.
     console: bool,
+    /// The task that had the art of the loading screen put there again, and
+    /// writes below it.
+    crest: Option<usize>,
     /// The rows of the picture that the display hasn't been sent.
     stale: Range<usize>,
 }
@@ -71,6 +75,7 @@ static SCREEN: Exclusive<Screen> = Exclusive::new(Screen {
     col: 0,
     attr: console::WHITE,
     console: false,
+    crest: None,
     stale: 0..0,
 });
 
@@ -101,20 +106,20 @@ pub fn draw(f: impl FnOnce(&mut Pen)) {
     });
 }
 
-/// Write bytes to the text console at the cursor, as `abi::console` says.
-/// The first time, that clears away what the Keep had on the screen. Returns
-/// how many columns and rows the screen has. This is what the `print` system
-/// call drives.
-pub fn console_write(bytes: &[u8]) -> (usize, usize) {
+/// Write a task's bytes to the text console at the cursor, as `abi::console`
+/// says. That first clears away the loading screen, whether the Keep put it
+/// there or another task did. Returns how many columns and rows the screen
+/// has. This is what the `print` system call drives.
+pub fn console_write(task: usize, bytes: &[u8]) -> (usize, usize) {
     let mut size = (0, 0);
     draw(|pen| {
-        if !pen.screen.console {
-            pen.clear();
+        if !pen.screen.console || pen.screen.crest.is_some_and(|by| by != task) {
+            pen.type_byte(task, console::CLEAR);
             pen.screen.console = true;
         }
         pen.cursor(false);
         for &b in bytes {
-            pen.type_byte(b);
+            pen.type_byte(task, b);
         }
         pen.cursor(true);
         size = (pen.cols(), pen.rows());
@@ -267,7 +272,7 @@ impl Pen<'_> {
         self.touch(top..top + piece.height);
     }
 
-    fn type_byte(&mut self, b: u8) {
+    fn type_byte(&mut self, task: usize, b: u8) {
         match b {
             b'\n' => self.newline(),
             b'\r' => self.screen.col = 0,
@@ -276,6 +281,12 @@ impl Pen<'_> {
                 self.screen.row = 0;
                 self.screen.col = 0;
                 self.screen.attr = console::WHITE;
+                self.screen.crest = None;
+            }
+            console::CREST => {
+                self.screen.row = banner::draw_crest(self);
+                self.screen.col = 0;
+                self.screen.crest = Some(task);
             }
             console::BACKSPACE => {
                 if self.screen.col > 0 {

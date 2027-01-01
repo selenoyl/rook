@@ -1,8 +1,8 @@
 //! Reading what a person types, a line or a key at a time.
 
-use crate::SCREEN;
+use crate::{KEYBOARD, SCREEN};
 use user::abi::console::DARK_GRAY;
-use user::ps2::{Key, Keyboard};
+use user::ps2::Key;
 
 /// The longest line.
 const MAX_LINE: usize = 120;
@@ -49,25 +49,15 @@ impl History {
     }
 }
 
-/// Wait for a key.
-pub fn read_key(keyboard: &mut Keyboard) -> Key {
-    loop {
-        if let Some(key) = keyboard.poll() {
-            return key;
-        }
-        let _ = user::sleep(1);
-    }
-}
-
 /// Read a line, echoing it. Backspace erases, the up and down arrows go
 /// through the history, and Ctrl-L clears the screen. None if Ctrl-C dropped
 /// the line.
-pub fn read_line(keyboard: &mut Keyboard, history: &History) -> Option<Line> {
+pub fn read_line(history: &History) -> Option<Line> {
     let mut line = Line::EMPTY;
     // How far back in the history we are; 0 is the new line.
     let mut back = 0;
     loop {
-        match read_key(keyboard) {
+        match KEYBOARD.next_key() {
             Key::Enter => {
                 SCREEN.print("\n");
                 return Some(line);

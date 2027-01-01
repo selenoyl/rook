@@ -9,7 +9,8 @@
 //!              ‖ next u8 ‖ next [32])
 //! ```
 //!
-//! It isn't encrypted: whoever holds the disk has these keys.
+//! Like everything in the Vault it is encrypted there, and only while the Vault
+//! is open is it in memory here.
 
 use crypto::sha3_256;
 use drawbridge::{ID_LEN, SavedKey, SavedKeys};
@@ -69,9 +70,9 @@ impl Book {
             Ok(bytes) => Book::read(bytes).ok_or(Error::Damaged),
             Err(Error::NotFound) => Ok(Book::new(secret, true)),
             // There is nothing to lose, and nowhere to keep it.
-            Err(Error::NoDisk | Error::Blank | Error::Foreign | Error::TooSmall) => {
-                Ok(Book::new(secret, false))
-            }
+            Err(
+                Error::NoDisk | Error::Blank | Error::Foreign | Error::Outdated | Error::TooSmall,
+            ) => Ok(Book::new(secret, false)),
             Err(why) => Err(why),
         }
     }
@@ -86,6 +87,17 @@ impl Book {
 
     pub fn is_kept(&self) -> bool {
         self.kept
+    }
+
+    /// Put a book that isn't in the Vault there, if there is a Vault by now.
+    /// An error if this copy must not be used any more, as the Vault is
+    /// locked or has failed.
+    pub fn look_after<A: Ask>(&mut self, files: &Client<A>) -> Result<(), Error> {
+        match files.find(Area::Keys, &file()?) {
+            Err(Error::Locked) => Err(Error::Locked),
+            Err(Error::NotFound) if !self.kept => self.save(files),
+            _ => Ok(()),
+        }
     }
 
     /// Write the book to the Vault. After an error nobody knows what the

@@ -15,6 +15,7 @@ testing = []
 
 [dependencies]
 abi = { path = "../abi" }
+crypto = { path = "../crypto" }
 gatehouse = { path = "../gatehouse" }
 
 [lints]

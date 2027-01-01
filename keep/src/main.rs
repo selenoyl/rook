@@ -145,9 +145,11 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
         Ordering::Relaxed,
     );
 
-    match random::seed() {
-        Some(source) => kprintln!("[keep] entropy: CSPRNG seeded from the CPU ({source})"),
-        None => kprintln!("[keep] entropy: no hardware RNG; CSPRNG seeded weakly from the clock"),
+    match random::feed() {
+        Some(source) => kprintln!("[keep] entropy: CSPRNG fed from the CPU ({source})"),
+        None => {
+            kprintln!("[keep] entropy: the CPU has no source of it, so nobody gets random bytes")
+        }
     }
 
     if !for_shell {
@@ -175,7 +177,7 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
     match watch {
         Watch::Peace => sched::become_idle(),
         Watch::Shell => {
-            kprintln!("[keep] console: the keyboard and screen are the shell's");
+            kprintln!("[keep] console: the keyboard is the porter's, and the loading screen is up");
             banner::keep_loading();
             sched::become_idle()
         }

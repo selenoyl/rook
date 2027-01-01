@@ -21,11 +21,11 @@ the art.
 
 ## Two Rooks
 
-`make pair` starts two machines, the *cottage* and the *tower*. To make them
-allies, type `castle tower` at the cottage and `castle cottage` at the tower,
-compare the codes, and press `y` at both. The tower runs a later release, made up
-for this, so `update` at the cottage gets it from there. Both start with a new
-disk every time.
+`make pair` starts two machines, the *cottage* and the *tower*. Both ask for a
+password, which is *open sesame*. To make them allies, type `castle tower` at the
+cottage and `castle cottage` at the tower, compare the codes, and press `y` at
+both. The tower runs a later release, made up for this, so `update` at the
+cottage gets it from there. Both start with a new disk every time.
 
 ## On a virtual machine or a PC
 
@@ -33,13 +33,18 @@ disk every time.
 GRUB, as a CD or from a USB stick. It goes straight to the loading screen and
 the shell. It needs no disk and no network card.
 
-**Hyper-V:** make a **Generation 1** machine and attach `rook.iso` as its DVD.
-Generation 2 is UEFI only, which Rook doesn't support yet. For the boot log,
-point a COM port at a named pipe.
+**Hyper-V:** make a **Generation 1** machine with at least 128 MB of memory, and
+attach `rook.iso` as its DVD. Generation 2 is UEFI only, which Rook doesn't support
+yet. For the boot log, point a COM port at a named pipe.
 
 **To keep files,** give the machine a new hard disk as the first drive on its
-first IDE controller, and type `format` once. Rook writes only to a disk that
-was blank when you did that.
+first IDE controller, and type `format` once. Choose a password, and write down the
+spare key that Rook shows you: without one of the two, nobody can open the disk
+again. Rook writes only to a disk that was blank when you did that. One from Rook
+0.11 or before isn't encrypted, so this Rook doesn't use it, and leaves it as it is.
+
+**Before you make a checkpoint** of the machine, type `lock`. A checkpoint holds all
+of its memory, and while the disk is open its key is in there.
 
 **To castle and update,** it needs a network card that Rook can drive. In Hyper-V
 that is the **Legacy Network Adapter**. Shut the machine down, and add one under
@@ -72,8 +77,9 @@ The Keep reads these words from its kernel command line:
 
 ## The tests
 
-`make test` runs them all. The suites in QEMU run side by side, and take well
-under a minute.
+`make test` runs them all. The suites in QEMU run side by side, and take about a
+minute. To play just one part of the shell test or the network test, give it
+`--only` and the part's name.
 
 - **Host tests** cover each library: the official cryptographic vectors, every
   refusal the protocols must make, random and corrupted packets, and a power cut
@@ -100,16 +106,20 @@ under a minute.
   between, it cuts the power and stops the cards. It also plays a stranger, who
   sends them everything they ever said and must not hear a word, and bad allies,
   who offer forged and broken releases or leave halfway
-  (`tidings/examples/ally.rs`).
+  (`tidings/examples/ally.rs`). And it locks one, which then has to forget its
+  allies and not answer them either.
 - **The shell test** (`tests/shell_test.py`) types on the keyboard and reads the
   letters back out of the pixels, in graphics and in text mode. It also checks
   the loading screen pixel for pixel, cuts the power to see that files are
   still there, and makes sure a disk with something else on it stays untouched.
-  And it puts newer shells on the disk for Raphael: one that works, one with a
-  bit changed, and one that hangs.
+  It tries passwords, right and wrong, and searches the disk and the machine's
+  memory for what shouldn't be there. It changes bits on the disk. And it puts newer
+  shells there for Raphael: one that works, one that isn't sealed, and one that
+  hangs.
 - **The stack check** (`tools/stack.py`) follows every call in the machine code
   and adds up what the deepest path needs, so that no task can run out of stack,
-  in ring 3 or in the Keep, whatever a stranger sends.
+  in ring 3 or in the Keep, whatever a stranger sends. It also checks that what has
+  to do with a secret uses no more of it than is overwritten afterwards.
 - **Review checks** (`tools/check.py`): `unsafe` only where it is allowed and
   listed in [UNSAFE.md](../UNSAFE.md), and the Keep under 10,000 lines.
 

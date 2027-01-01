@@ -2,13 +2,12 @@
 //! updates that come from them.
 
 use crate::files::name_in;
-use crate::line::read_key;
-use crate::{SCREEN, failed, verdict};
+use crate::{KEYBOARD, SCREEN, failed, verdict};
 use core::fmt::Write;
 use user::TICKS_PER_SECOND;
 use user::abi::console::{DARK_GRAY, GOLD_DARK, LIGHT_GRAY, WHITE};
 use user::allies::{Allies, Progress, through};
-use user::ps2::{Key, Keyboard};
+use user::ps2::Key;
 
 /// The handle to ask Raphael.
 const RAPHAEL: u64 = 4;
@@ -38,7 +37,7 @@ pub fn list() {
 
 /// Make another machine an ally by this name, together with whoever sits at
 /// that one.
-pub fn castle(keyboard: &mut Keyboard, name: &str) {
+pub fn castle(name: &str) {
     if name.is_empty() {
         return failed(format_args!(
             "give the other Rook a name, as in 'castle tower'"
@@ -64,7 +63,7 @@ pub fn castle(keyboard: &mut Keyboard, name: &str) {
             Ok(Progress::Idle) => return failed(format_args!("there was no other Rook")),
             Err(why) => return failed(format_args!("{why}")),
         }
-        if keyboard.poll() == Some(Key::Ctrl(b'c')) {
+        if KEYBOARD.key() == Some(Key::Ctrl(b'c')) {
             let _ = ALLIES.cancel();
             return SCREEN.colored(DARK_GRAY, "^C\n");
         }
@@ -76,7 +75,7 @@ pub fn castle(keyboard: &mut Keyboard, name: &str) {
     SCREEN.color(LIGHT_GRAY);
     let _ = write!({ SCREEN }, "Does the other Rook show the same? (y/n) ");
     let same = loop {
-        match read_key(keyboard) {
+        match KEYBOARD.next_key() {
             Key::Char(b'y' | b'Y') => break true,
             Key::Char(b'n' | b'N') | Key::Ctrl(b'c') => break false,
             _ => {}

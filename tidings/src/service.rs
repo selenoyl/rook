@@ -128,10 +128,12 @@ pub enum Trouble {
     BadQuestion = 9,
     /// Gabriel doesn't answer.
     Silent = 10,
+    /// The machine has no random numbers, so he can keep no secrets.
+    NoRandom = 11,
 }
 
 impl Trouble {
-    const ALL: [Trouble; 10] = [
+    const ALL: [Trouble; 11] = [
         Trouble::NoCard,
         Trouble::NoAlly,
         Trouble::NameTaken,
@@ -142,6 +144,7 @@ impl Trouble {
         Trouble::NotAllowed,
         Trouble::BadQuestion,
         Trouble::Silent,
+        Trouble::NoRandom,
     ];
 
     fn from_byte(byte: u8) -> Option<Trouble> {
@@ -164,6 +167,7 @@ impl core::fmt::Display for Trouble {
             Trouble::NotAllowed => "that is not allowed",
             Trouble::BadQuestion => "Gabriel did not understand",
             Trouble::Silent => "Gabriel doesn't answer",
+            Trouble::NoRandom => "this processor has no random numbers to make keys from",
         })
     }
 }

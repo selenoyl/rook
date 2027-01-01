@@ -20,6 +20,10 @@
 //! **Trade.** All that allies ask each other so far is which releases they
 //! have, and for those releases (see [`trade`]).
 //!
+//! **The Vault** holds the keys, so without its password nobody gets them.
+//! When it is locked again, they are forgotten here too (see
+//! [`Host::forget`]), and the machine is silent until someone opens it.
+//!
 //! Someone who recorded a call that nobody answered can send it again until
 //! the next one that is answered. They then get a reply, which tells them
 //! that the Rook it was for is here, and can keep a call from coming
@@ -77,6 +81,10 @@ pub trait Host {
     fn built_in(&self, offset: u64, room: &mut [u8]) -> usize;
     /// Write a line to the log.
     fn log(&self, line: Arguments);
+    /// The Vault was locked, so the keys that came from it must not stay in
+    /// memory. A real program ends here, and starts over with its memory as
+    /// new: then not even a copy is left that the compiler made.
+    fn forget(&mut self);
 }
 
 /// How long an ally has to reply to a call, and how often it is repeated.
@@ -94,6 +102,8 @@ const CALLED_IDLE: u64 = 60 * TICKS_PER_SECOND;
 const PAUSE: u64 = TICKS_PER_SECOND;
 /// How long to leave the Vault alone after it failed.
 const BOOK_RETRY: u64 = 10 * TICKS_PER_SECOND;
+/// How often to see whether the Vault was locked, or made.
+const BOOK_LOOK: u64 = TICKS_PER_SECOND;
 
 /// How many allies can have us on the line at once.
 const LINES: usize = 4;
@@ -141,9 +151,12 @@ pub struct Messenger<A, H> {
     files: vault::client::Client<A>,
     host: H,
     me: Address,
-    /// None if the Vault failed. It is read again after a while.
+    /// None while the Vault is locked, or if it failed. Then it is read again
+    /// after a while.
     book: Option<Book>,
     book_retry: u64,
+    /// When to look after the Vault next.
+    book_look: u64,
     castling: Option<Castling>,
     receipt: Option<Receipt>,
     dialing: Option<Dialing>,
@@ -164,6 +177,7 @@ impl<A: Ask, H: Host> Messenger<A, H> {
             me: Address::of(card),
             book: None,
             book_retry: 0,
+            book_look: 0,
             castling: None,
             receipt: None,
             dialing: None,
@@ -228,6 +242,7 @@ impl<A: Ask, H: Host> Messenger<A, H> {
 
     /// One turn of the wire: take what came in, and send what is due.
     pub fn turn(&mut self) {
+        self.look_after_the_book();
         let mut frame = [0; MAX_FRAME];
         for _ in 0..FRAMES {
             let Some(length) = self.host.receive(&mut frame) else {
@@ -647,6 +662,19 @@ impl<A: Ask, H: Host> Messenger<A, H> {
         self.book.as_mut().ok_or(Trouble::Book)
     }
 
+    /// See how the Vault is doing, now and then. If someone has locked it, the
+    /// keys must go here too. If someone has just made one, it gets the book.
+    fn look_after_the_book(&mut self) {
+        let now = self.host.now();
+        let Some(book) = self.book.as_mut().filter(|_| now >= self.book_look) else {
+            return;
+        };
+        self.book_look = now.saturating_add(BOOK_LOOK);
+        if let Err(why) = book.look_after(&self.files) {
+            self.lose_the_book(why);
+        }
+    }
+
     fn save(&mut self) -> Result<(), Trouble> {
         let saved = match &mut self.book {
             Some(book) => book.save(&self.files),
@@ -660,12 +688,20 @@ impl<A: Ask, H: Host> Messenger<A, H> {
 
     /// The Vault failed, so nobody knows which keys it holds now, and those
     /// are the ones that will count after a restart. Everyone hangs up, and
-    /// the book is read again after a while.
+    /// the book is read again after a while. The same goes for a Vault that
+    /// is locked, but there is nothing wrong with that, and it can be open
+    /// again at any moment.
     fn lose_the_book(&mut self, why: vault::Error) {
-        self.host
-            .log(format_args!("the book of allies is out of reach: {why}"));
-        self.book = None;
-        self.book_retry = self.host.now().saturating_add(BOOK_RETRY);
+        let had_it = self.book.take().is_some();
+        if why != vault::Error::Locked {
+            self.host
+                .log(format_args!("the book of allies is out of reach: {why}"));
+            self.book_retry = self.host.now().saturating_add(BOOK_RETRY);
+        } else if had_it {
+            self.host.forget();
+        }
+        self.castling = None;
+        self.receipt = None;
         self.dialing = None;
         self.ours = None;
         self.theirs = [const { None }; LINES];
@@ -711,13 +747,9 @@ impl<'a> Answer<'a> {
     }
 }
 
-/// What to answer, whatever the question, on a machine without a network
-/// card. Returns the answer's length.
-pub fn without_a_card(room: &mut [u8]) -> usize {
-    write_trouble(Trouble::NoCard, room)
-}
-
-fn write_trouble(trouble: Trouble, room: &mut [u8]) -> usize {
+/// What to answer, whatever the question, on a machine where a messenger can't
+/// work. Returns the answer's length.
+pub fn write_trouble(trouble: Trouble, room: &mut [u8]) -> usize {
     let mut out = Writer::new(room);
     let _ = out.put(&[trouble as u8]);
     out.used()

@@ -1,11 +1,11 @@
 //! The commands for files in the Vault.
 
-use crate::line::{History, read_key, read_line};
-use crate::{SCREEN, failed, verdict};
+use crate::line::{History, read_line};
+use crate::{KEYBOARD, SCREEN, failed, verdict};
 use core::fmt::{self, Write};
 use user::abi::console::{DARK_GRAY, GOLD_DARK, LIGHT_GRAY, WHITE};
-use user::files::{Area, Error, Files, MAX_FILES, MAX_NAME, Name, PART, through};
-use user::ps2::{Key, Keyboard};
+use user::files::{Area, Error, Files, MAX_FILES, MAX_NAME, Name, PART, advice, through};
+use user::ps2::Key;
 
 /// The handle to ask the Vault.
 const VAULT: Files = through(3);
@@ -29,14 +29,27 @@ impl fmt::Display for Size {
     }
 }
 
-/// Say what went wrong.
+/// Say what went wrong, and what can be done about it.
 fn trouble(what: &str, why: Error) {
     match what {
         "" => failed(format_args!("{why}")),
         what => failed(format_args!("{what}: {why}")),
     }
-    if why == Error::Blank {
-        SCREEN.colored(DARK_GRAY, "'format' makes it a Vault.\n");
+    if let Some(advice) = advice(why) {
+        SCREEN.color(DARK_GRAY);
+        say!("{advice}");
+    }
+}
+
+/// Say if something is wrong with the disk. That nobody can keep files on it
+/// yet isn't wrong, as it may well be meant for something else.
+pub fn greet() {
+    match VAULT.info() {
+        Ok(_) | Err(Error::NoDisk | Error::Blank | Error::Foreign) => {}
+        Err(why) => {
+            trouble("", why);
+            say!("");
+        }
     }
 }
 
@@ -48,7 +61,7 @@ pub fn name_in(text: &str) -> Option<Name> {
 }
 
 /// List the files, by name.
-pub fn list(keyboard: &mut Keyboard) {
+pub fn list() {
     let mut files = [None; MAX_FILES];
     let mut count = 0;
     let listed = VAULT.list(Area::Home, |file| {
@@ -62,7 +75,7 @@ pub fn list(keyboard: &mut Keyboard) {
     }
     let files = &mut files[..count];
     files.sort_unstable();
-    let mut page = Pager::new(keyboard);
+    let mut page = Pager::new();
     for (name, length) in files.iter().flatten() {
         page.color(GOLD_DARK);
         let _ = write!(page, "  {name:<MAX_NAME$}  ");
@@ -75,10 +88,10 @@ pub fn list(keyboard: &mut Keyboard) {
 }
 
 /// Show a file.
-pub fn read(keyboard: &mut Keyboard, name: &str) {
+pub fn read(name: &str) {
     let Some(name) = name_in(name) else { return };
     let result = VAULT.find(Area::Home, &name).and_then(|file| {
-        let mut page = Pager::new(keyboard);
+        let mut page = Pager::new();
         page.color(LIGHT_GRAY);
         let mut offset = 0;
         let mut last = b'\n';
@@ -103,7 +116,7 @@ pub fn read(keyboard: &mut Keyboard, name: &str) {
 
 /// Write a file: the text after its name, or if there is none, lines typed
 /// until one that is only a dot.
-pub fn write(keyboard: &mut Keyboard, rest: &str) {
+pub fn write(rest: &str) {
     let (name, text) = rest.split_once(' ').unwrap_or((rest, ""));
     let Some(name) = name_in(name) else { return };
     // Before anyone types a page of text for nothing.
@@ -128,7 +141,7 @@ pub fn write(keyboard: &mut Keyboard, rest: &str) {
         );
         loop {
             SCREEN.color(WHITE);
-            match read_line(keyboard, &History::new()) {
+            match read_line(&History::new()) {
                 Some(line) if line.text() == "." => break,
                 Some(line) => {
                     if add(line.text()).is_none() {
@@ -170,20 +183,8 @@ pub fn disk() {
     }
 }
 
-/// Make a blank disk a Vault. The Vault refuses any other.
-pub fn format() {
-    match VAULT.format() {
-        Ok(()) => verdict(true, format_args!("the disk is a Vault now")),
-        Err(Error::Foreign) if VAULT.info().is_ok() => {
-            failed(format_args!("the disk is a Vault already"));
-        }
-        Err(why) => trouble("", why),
-    }
-}
-
 /// Shows text a screenful at a time.
-struct Pager<'a> {
-    keyboard: &'a mut Keyboard,
+pub struct Pager {
     cols: usize,
     /// Lines to a page, those left on this one, and where in the line it is.
     lines: usize,
@@ -195,12 +196,11 @@ struct Pager<'a> {
     count: usize,
 }
 
-impl<'a> Pager<'a> {
-    fn new(keyboard: &'a mut Keyboard) -> Pager<'a> {
+impl Pager {
+    pub fn new() -> Pager {
         let (cols, rows) = SCREEN.size();
         let lines = rows.saturating_sub(1).max(1);
         Pager {
-            keyboard,
             cols,
             lines,
             left: lines,
@@ -211,7 +211,7 @@ impl<'a> Pager<'a> {
         }
     }
 
-    fn color(&mut self, color: u8) {
+    pub fn color(&mut self, color: u8) {
         self.send();
         SCREEN.color(color);
     }
@@ -255,7 +255,7 @@ impl<'a> Pager<'a> {
         const MORE: &str = "-- any key for more, q to stop --";
         self.send();
         SCREEN.colored(DARK_GRAY, MORE);
-        let key = read_key(self.keyboard);
+        let key = KEYBOARD.next_key();
         SCREEN.erase(MORE.len());
         SCREEN.color(LIGHT_GRAY);
         self.stopped = matches!(key, Key::Char(b'q' | b'Q') | Key::Ctrl(b'c'));
@@ -268,7 +268,7 @@ impl<'a> Pager<'a> {
     }
 }
 
-impl fmt::Write for Pager<'_> {
+impl fmt::Write for Pager {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.show(text.as_bytes());
         Ok(())

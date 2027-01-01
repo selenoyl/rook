@@ -5,7 +5,7 @@ use vault::client::{Ask, Client};
 
 pub use vault::client::Found;
 pub use vault::service::{Info, Listed, PART};
-pub use vault::{Area, Error, MAX_FILES, MAX_NAME, Name};
+pub use vault::{Area, Error, MAX_FILES, MAX_NAME, Name, SpareKey};
 
 /// How long to wait for an answer: longer than the Vault gives its disk.
 const PATIENCE: u64 = 45 * TICKS_PER_SECOND;
@@ -35,6 +35,17 @@ pub type Files = Client<ThroughWrit>;
 /// The Vault that the Ask Writ at `handle` leads to.
 pub const fn through(handle: u64) -> Files {
     Client(ThroughWrit::new(handle, PATIENCE))
+}
+
+/// What a person can do about it, if there is anything.
+pub fn advice(why: Error) -> Option<&'static str> {
+    Some(match why {
+        Error::Blank => "'format' makes it a Vault, with a password.",
+        Error::Locked => "'lock' asks for its password.",
+        Error::Outdated => "Rook 0.11 can read it. This one needs a blank disk.",
+        Error::Altered => "Somebody may have changed it. Nothing on it can be trusted.",
+        _ => return None,
+    })
 }
 
 /// Whether the Vault says anything within `patience` ticks, if only that

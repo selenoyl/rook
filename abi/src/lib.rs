@@ -27,7 +27,7 @@ pub use release::Release;
 /// The version of this interface: the calls below, and what the services say
 /// to each other. An update names the one it was built for, and runs on no
 /// other.
-pub const INTERFACE: u32 = 2;
+pub const INTERFACE: u32 = 3;
 
 /// The release this was built as. The tests build newer ones by setting
 /// `ROOK_RELEASE`.
@@ -91,6 +91,7 @@ pub mod call {
     pub const IO_WRITE: u64 = 12;
     /// Fill a buffer with cryptographically-random bytes: `(address,
     /// length)`. Needs no Writ; randomness is safe for any task to ask for.
+    /// The result is `NoRandom` on a processor that has no source of it.
     pub const RANDOM: u64 = 13;
     /// RESTART(handle, falls): start the task that a Restart or Update Writ
     /// at `handle` names, with its memory as new. It must have ended, or not
@@ -161,12 +162,17 @@ pub mod console {
     pub const BACKSPACE: u8 = 0x08;
     /// Clear the screen.
     pub const CLEAR: u8 = 0x0c;
+    /// Show only the art of the loading screen, and put the cursor below it,
+    /// at the start of a line with at least another one after it. Once another
+    /// task prints something, all of this makes way for it, as the loading
+    /// screen itself does.
+    pub const CREST: u8 = 0x0e;
     /// Add one of the 16 colors to this to draw what follows in it.
     pub const COLOR: u8 = 0x10;
 
-    /// How long the loading screen stays, in ticks since the scheduler
-    /// started, for a person to get to see it. The first `PRINT` takes its
-    /// place, so a program that isn't in a hurry waits until then.
+    /// How long it takes until the light on the loading screen has run out
+    /// along its line, in ticks since the scheduler started. The first `PRINT`
+    /// takes its place, so a program that isn't in a hurry waits until then.
     pub const LOADING: u64 = 2 * super::TICKS_PER_SECOND;
 
     // The colors Rook's screens use. The golds are the crest's.
@@ -221,6 +227,8 @@ pub enum Error {
     /// The other side is gone: the listener ended or moved on without
     /// answering, or the asker gave up before the answer came.
     Gone = 7,
+    /// The processor has no source of random numbers.
+    NoRandom = 8,
 }
 
 impl Error {
@@ -243,6 +251,7 @@ pub fn result(raw: u64) -> Result<u64, Option<Error>> {
         5 => Some(Error::BadCapability),
         6 => Some(Error::TimedOut),
         7 => Some(Error::Gone),
+        8 => Some(Error::NoRandom),
         _ => None,
     })
 }
@@ -269,6 +278,16 @@ pub mod status {
     }
 }
 
+/// What Michael makes of how an angel ends. Any other code means that it has
+/// fallen.
+pub mod exit {
+    /// It is done, and he leaves it be.
+    pub const DONE: u64 = 0;
+    /// Nothing is wrong, but it wants to start over, as what was in its memory
+    /// must not stay there. The Keep gives it back as new.
+    pub const AGAIN: u64 = 2;
+}
+
 /// The badges the Keep puts on each program's Ask Writs, so that whoever it
 /// asks knows who that is.
 pub mod badge {
@@ -276,6 +295,7 @@ pub mod badge {
     pub const RAPHAEL: u64 = 2;
     pub const GABRIEL: u64 = 3;
     pub const CHECK: u64 = 4;
+    pub const PORTER: u64 = 5;
 }
 
 /// The one argument a program starts with: its role in the low byte, above

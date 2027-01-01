@@ -56,6 +56,11 @@ fn seal_image(program: &str, release: &str, from: &str, to: &str) -> Result<(), 
     let sealed = write_seal(&manifest, length, &approvals, &mut package);
     package.truncate(sealed.ok_or("the seal doesn't fit")?);
     package.extend(image);
+    // The same program gets the same seal. If it is there already, whatever
+    // is built from it needn't be built again.
+    if std::fs::read(to).is_ok_and(|there| there == package) {
+        return Ok(());
+    }
     std::fs::write(to, &package).map_err(|e| format!("{to}: {e}"))?;
     println!(
         "{to}: {program} {release}, sealed by {} of {} seats",

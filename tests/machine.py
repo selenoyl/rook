@@ -6,8 +6,10 @@ recognizes the Keep's letters in the pixels; in VGA text mode it reads the
 text buffer.
 
 The disks are made with vault/examples/mkvault.rs, and hold updates from
-`make updates`. `make` builds both first.
+`make updates`. `make` builds both first. Most of them open at once, which is
+fine for a test; one that Rook formats itself takes as long as a real one.
 """
+import hashlib
 import os
 import re
 import shutil
@@ -19,8 +21,13 @@ import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
 
-BOOT_TIMEOUT = 20
+# A start takes seconds, but longer when many machines start at once, through the BIOS and GRUB.
+BOOT_TIMEOUT = 60
 STEP_TIMEOUT = 15
+# How many parts of a test run at the same time. With more machines, the clocks in them fall behind.
+MACHINES = 6
+# A try at a password fills 64 MiB three times over, and this computer is busy.
+LOCK_TIMEOUT = 90
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 ASSETS = os.path.join(ROOT, "keep/assets")
 MKVAULT = os.path.join(ROOT, "target/x86_64-unknown-linux-gnu/release/examples/mkvault")
@@ -48,11 +55,21 @@ TEXT_NAME = "R  O  O  K"
 TEXT_MOTTO = "Nisi Dominus custodierit civitatem, frustra vigilat qui custodit eam."
 TEXT_LINE, TEXT_LINE_HALF = 0xC4, 28
 
+# What opens the disks that the tests make.
+PASSWORD = "open sesame"
+# The first row of text that is free below the art: see keep/src/banner.rs.
+FREE_ROW, TEXT_FREE_ROW = 28, 20
+# Where the files start on the disk, and how much of one goes into a block: see vault/src/directory.rs.
+BLOCK, FIRST_BLOCK, DATA = 512, 162, 496
+# The key to a whole `--quick` disk: see vault/examples/mkvault.rs.
+KNOWN_KEY = hashlib.sha256(b"\0").digest()
+MEMORY = 128 << 20
+
 KEY_NAMES = {" ": "spc", "\n": "ret", "-": "minus", ".": "dot", ",": "comma", "/": "slash"}
 
 
 class Machine:
-    def __init__(self, args, disk=None, card=()):
+    def __init__(self, args, disk=None, card=(), disk_speed=None):
         self.text = args.text
         self.iso = args.image.endswith(".iso")
         self.cols = TEXT_COLS if self.text else COLS
@@ -65,9 +82,10 @@ class Machine:
         monitor = os.path.join(self.work, "monitor.sock")
         words = "shell text" if self.text else "shell"
         boot = ["-boot", "d", "-cdrom", args.image] if self.iso else ["-kernel", args.image, "-append", words]
-        drive = ["-drive", f"file={disk},format=raw,if=ide,index=0"] if disk else []
+        limit = f",throttling.iops-total={disk_speed}" if disk_speed else ""
+        drive = ["-drive", f"file={disk},format=raw,if=ide,index=0{limit}"] if disk else []
         self.qemu = subprocess.Popen(
-            ["qemu-system-x86_64", "-cpu", "max", "-m", "128M", "-display", "none", "-no-reboot",
+            ["qemu-system-x86_64", "-cpu", "max", "-m", f"{MEMORY >> 20}M", "-display", "none", "-no-reboot",
              "-vga", args.vga, "-serial", f"file:{self.serial_log}", "-monitor", f"unix:{monitor},server,nowait",
              *boot, *drive, *card])
         deadline = time.time() + 10
@@ -131,11 +149,24 @@ class Machine:
         """The lines of text on the screen. None in any other mode, or on the loading screen."""
         art, _, _ = self.loading_screen
         cells = self.text_cells() if self.text else self.pixels()
-        if not cells or cells[:len(art)] == art:
-            return []
+        return [] if not cells or cells[:len(art)] == art else self.read_rows(cells, 0)
+
+    def below_the_crest(self):
+        """The lines of text below the art of the loading screen. None if that isn't there, to the last pixel."""
+        before, lines, after = self.loading_screen
+        screen = self.text_cells() if self.text else self.pixels()
+        lit = next(line for line, lit in lines.items() if lit == 1)
+        art = before + (list(lit) if self.text else lit) + after
+        end = TEXT_FREE_ROW * TEXT_COLS if self.text else (TOP + FREE_ROW * CELL_H) * WIDTH * 3
+        if screen[:end] != art[:end]:
+            return None
+        return [line.strip() for line in self.read_rows(screen, TEXT_FREE_ROW if self.text else FREE_ROW) if line]
+
+    def read_rows(self, cells, first):
+        """The lines of text on the screen from this row on."""
         if not self.text:
-            return [self.read_row(cells, row) for row in range(ROWS)]
-        text = "".join(chr(c & 0xFF) if 0x20 <= c & 0xFF < 0x7F else "#" for c in cells)
+            return [self.read_row(cells, row) for row in range(first, ROWS)]
+        text = "".join(chr(c & 0xFF) if 0x20 <= c & 0xFF < 0x7F else "#" for c in cells[first * TEXT_COLS:])
         return [text[i:i + TEXT_COLS].rstrip() for i in range(0, len(text), TEXT_COLS)]
 
     def read_row(self, pixels, row):
@@ -166,6 +197,17 @@ class Machine:
             self.letters[shape] = next(near, "#")
         return self.letters[shape]
 
+    def holds(self, *secrets):
+        """Which of these are anywhere in the machine's memory."""
+        dump = os.path.join(self.work, "memory")
+        # Without the quotes, QEMU takes the path's first slash for a division.
+        self.command(f'pmemsave 0 {MEMORY} "{dump}"')
+        with open(dump, "rb") as f:
+            memory = f.read()
+        os.remove(dump)
+        assert len(memory) == MEMORY
+        return [secret for secret in secrets if secret in memory]
+
     def watch_loading(self, save=None):
         """Watch the loading screen until it has been gone for half a second. Returns how
         far its line was lit each time that the screen was right, to the last pixel."""
@@ -193,33 +235,51 @@ class Machine:
             picture.save(save)
         return seen
 
-    def wait_for(self, what, timeout=STEP_TIMEOUT):
+    def wait_for(self, what, timeout=STEP_TIMEOUT, look=None):
         """Wait for `what(screen lines)` to be true; returns whether it was."""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if what(self.screen()):
+            if what((look or self.screen)()):
                 return True
             time.sleep(0.1)
         return False
 
-    def ask(self, typed, want):
+    def wait_below_the_crest(self, *want, timeout=LOCK_TIMEOUT):
+        """Wait until just these lines are below the crest; returns whether they were."""
+        return self.wait_for(lambda lines: lines == list(want), timeout, self.below_the_crest)
+
+    def unlock(self, password=PASSWORD):
+        """Wait for Rook to ask for the password, and type it. Returns whether it asked."""
+        asked = self.wait_below_the_crest("Password", timeout=BOOT_TIMEOUT)
+        self.type(password + "\n")
+        return asked
+
+    def ask(self, typed, want, timeout=STEP_TIMEOUT):
         """Type a command on a clear screen; returns whether `want` came back."""
         self.type("clear\n")
         cleared = self.wait_for(only_a_prompt)
         self.type(typed)
-        return cleared and self.wait_for(answers(want))
+        return cleared and self.wait_for(answers(want), timeout)
 
     def report(self):
         """What to look at when a step failed."""
-        log = open(self.serial_log, errors="replace").readlines()
-        return ["the screen:", *(f"| {line}" for line in self.screen()),
-                "the end of the serial log:", *(f"| {line.rstrip()}" for line in log[-8:])]
+        return ["the screen:", *(f"| {line}" for line in self.screen() or self.below_the_crest() or []),
+                "the end of the serial log:", *(f"| {line}" for line in self.log().splitlines()[-8:])]
+
+    def log(self):
+        """All that the serial port said."""
+        return open(self.serial_log, errors="replace").read()
 
     def stop(self):
         """Cut the power."""
         self.qemu.kill()
         self.qemu.wait()
         shutil.rmtree(self.work, ignore_errors=True)
+
+
+def parts_of(key):
+    """A key as a processor handles it, in 8 bytes at a time."""
+    return [key[i:i + 8] for i in range(0, len(key), 8)]
 
 
 def last_line(lines):
@@ -240,9 +300,14 @@ def only_a_prompt(lines):
     return lines[:1] == ["rook>"] and not any(lines[1:])
 
 
-def is_up(lines):
-    """The shell has just started. On a busy computer, the disk may have been slow, and Rook says so."""
-    return only_a_prompt(lines[1:] if lines[:1] == ["Waiting for the disk..."] else lines)
+def wait_until(so, seconds=30):
+    """Wait until this is so; returns whether it was."""
+    deadline = time.time() + seconds
+    while not so():
+        if time.time() > deadline:
+            return False
+        time.sleep(0.2)
+    return True
 
 
 def strokes(cell):
@@ -347,27 +412,41 @@ class Bench:
         self.machine = None
         self.work = tempfile.mkdtemp(prefix="rook-disks-")
         self.disk = os.path.join(self.work, "disk.img")
+        # What opens the Vault on the disk, if there is one.
+        self.password = None
 
-    def start(self, disk=True):
-        """Cut the power and start again."""
+    def start(self, disk=True, disk_speed=None):
+        """Cut the power and start again. The disk can be slow, and do only so many blocks a second."""
         if self.machine:
             self.machine.stop()
-        self.machine = Machine(self.args, self.disk if disk else None, self.card)
+        self.machine = Machine(self.args, self.disk if disk else None, self.card, disk_speed)
         return self.machine
 
-    def boot(self, disk=True, until=is_up, timeout=BOOT_TIMEOUT):
-        """Start again. Returns the machine, and whether the shell came up, or `until` was true."""
+    def boot(self, disk=True, until=only_a_prompt, timeout=BOOT_TIMEOUT):
+        """Start again, and type the password if there is one. Returns the machine, and
+        whether it asked for that, and the shell came up, or `until` was true."""
         m = self.start(disk)
-        return m, m.wait_for(until, timeout)
+        if not disk or self.password is None:
+            return m, m.wait_for(until, timeout)
+        return m, m.unlock(self.password) and m.wait_for(until, timeout + LOCK_TIMEOUT)
 
-    def make_vault(self, *contents):
-        """Start over with a new disk. `contents` are AREA/NAME=FILE."""
-        subprocess.run([MKVAULT, self.disk, *contents], check=True, stdout=subprocess.DEVNULL)
+    def make_vault(self, *contents, quick=True):
+        """Start over with a new disk. `contents` are AREA/NAME=FILE. Returns its spare key."""
+        made = subprocess.run([MKVAULT, *["--quick"] * quick, self.disk, PASSWORD, *contents],
+                              check=True, stdout=subprocess.PIPE, text=True)
+        self.password = PASSWORD
+        return made.stdout.split()[-1]
 
-    def change_disk(self, after, offset):
-        """Change the byte of the disk that comes `offset` bytes after the start of `after`."""
+    def write_disk(self, contents):
+        """Start over with a disk that holds this, and no Vault."""
+        with open(self.disk, "wb") as f:
+            f.write(contents)
+        self.password = None
+
+    def change_disk(self, block):
+        """Change one bit in the middle of this block of the disk."""
+        at = block * BLOCK + BLOCK // 2
         with open(self.disk, "r+b") as f:
-            at = f.read().index(after) + offset
             f.seek(at)
             byte = f.read(1)[0]
             f.seek(at)
@@ -384,13 +463,13 @@ class Bench:
 
 def play(part, stage):
     """Play one part of a test until a step fails. Returns what to say about it, and whether it went well."""
-    here, out = stage(), []
+    here, out, began = stage(), [], time.time()
     try:
         for name, worked in part(here):
             out.append(f"{'ok   ' if worked else 'FAIL '} {name}")
             if not worked:
                 return out + [f"      {line}" for line in here.report()], False
-        return out, True
+        return out + [f"      {part.__name__} took {time.time() - began:.0f} s"], True
     finally:
         here.clean_up()
 
@@ -399,10 +478,10 @@ def run(parts, stage):
     """Play the parts of a test side by side, each in a process and on a stage of its
     own. A part is a function that takes the stage, and yields a name for each step and
     whether it worked. Returns how many steps passed, or None if one failed."""
-    with ProcessPoolExecutor(len(parts)) as pool:
+    with ProcessPoolExecutor(MACHINES) as pool:
         results = list(pool.map(play, parts, [stage] * len(parts)))
     for out, _ in results:
         print("\n".join(out))
     if all(good for _, good in results):
-        return sum(len(out) for out, _ in results)
+        return sum(line.startswith("ok") for out, _ in results for line in out)
     return None

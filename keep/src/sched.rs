@@ -38,7 +38,7 @@ use abi::{Error, status};
 pub const MAX_TASKS: usize = TASK_SLOTS;
 const IDLE: usize = 0;
 /// Writs a task may hold at once.
-pub const CAPS_PER_TASK: usize = 8;
+pub const CAPS_PER_TASK: usize = 12;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {

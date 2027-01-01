@@ -19,6 +19,8 @@ no crates.
   (FIPS 202), **HMAC** (RFC 2104) and **HKDF** (RFC 5869).
 - **ChaCha20**, **Poly1305**, and the **ChaCha20-Poly1305 AEAD**
   (RFC 8439).
+- **Argon2id** (RFC 9106), which makes keys from passwords, over **BLAKE2b**
+  (RFC 7693).
 - **X25519** Diffie-Hellman (RFC 7748) and **Ed25519** signatures
   (RFC 8032), over a shared 2^255-19 field.
 - **ML-KEM-1024** (FIPS 203), the post-quantum key-encapsulation mechanism —
@@ -31,7 +33,9 @@ no crates.
   signature.
 - The symmetric pieces and the X25519 ladder are constant-time — no step
   branches on a key or a secret. Ed25519 signing is not yet (its
-  double-and-add walks the scalar's bits), and the code says so.
+  double-and-add walks the scalar's bits), and the code says so. Argon2id isn't
+  by design: after the first half of its first pass, where it reads in memory
+  depends on the password.
 
 Every primitive is checked against the official RFC/NIST **known-answer
 vectors** two ways: as host unit tests (`make test` runs them), and by
@@ -44,6 +48,51 @@ an SLH-DSA signature verify). A single wrong constant or rotation fails a
 vector, so this is a real correctness gate. It has not been through a security
 audit, so — as the design doc itself budgets — nothing here protects
 anything real until it has.
+
+## The disk, and its password
+
+<sub>`vault/`, `user/src/bin/vault.rs`, `user/src/bin/porter.rs`</sub>
+
+Everything that Rook keeps on a disk is encrypted, down to the names of the files.
+A password opens it.
+
+- **Every guess is expensive.** Argon2id makes a key from the password, and fills
+  64 MiB three times over to do so: the second of the two settings that RFC 9106
+  recommends. Once, that takes a PC a fraction of a second. It makes guessing slow
+  for everyone, even on computers built for it, but it can't save a bad password.
+  Four or five words picked at random make a good one.
+- **That key opens another one.** The master key is random, and the disk holds it
+  twice: encrypted under the key from the password, and under one from a **spare
+  key**. So changing the password doesn't mean writing every file anew. The spare
+  key has 25 letters and digits, which is 125 random bits, and is shown once, for
+  you to write down.
+- **Changes are noticed.** Each block carries a tag from ChaCha20-Poly1305 that
+  fits only there, and the directory has one for all of it. A file gets a new key
+  each time it is written, and so does the directory, so no key ever encrypts two
+  things in the same way.
+- **Only the porter sees a password.** He minds the keyboard, and hands on to the
+  shell what is meant for it. What he doesn't need any more he overwrites, and so
+  does the Vault.
+- **A locked Rook keeps no secrets.** When you type `lock`, the Vault, the shell and
+  Gabriel start over with their memory as new: the keys, your files and the allies
+  are gone from it. A test then searches all of the machine's memory, and finds no
+  key, no password, and nothing from a file.
+
+What it doesn't do, plainly:
+
+- While the Vault is open, its key is in memory. Whoever can read that has it, and
+  that includes the computer a virtual machine runs on. A checkpoint of a running
+  virtual machine has a copy too, so lock Rook before you make one.
+- Someone who gets at the disk can put back an older state of all of it, or a blank
+  one. Nothing on the disk itself could show that. They can also see how much of it
+  was ever used, and what changes between two looks.
+- A new password is for this disk. A copy that someone made before still opens with
+  the old one.
+- Nothing checks the boot image yet. Someone who can change that could have it keep
+  your password.
+- A shell that was taken over could draw a screen that looks like the porter's, and
+  ask for the password there. There is no key yet that only he would answer to.
+- Rook doesn't lock by itself when you walk away.
 
 ## Drawbridge: private, proven sessions
 
@@ -188,11 +237,22 @@ tampered field, a prompt that is not an approval, and a signature from
 another Knight. Enrollment, the number-matching interface, batch receipts
 and key renewal are still to come. Not audited.
 
+## What is still missing
+
+Other systems have some defenses that Rook doesn't have yet. They come next.
+
+- **Everything is always at the same place in memory,** the Keep and the programs
+  alike. Someone who finds a hole has it easier when they know where things are.
+- **Nothing protects from processor leaks,** such as Spectre and Meltdown. A program
+  that was taken over could use them to learn what it has no right to read.
+- **Nothing checks the boot image,** neither the Keep nor the programs in it.
+
 ## What is only for show
 
 The secrets of the development Round Table are published in this repository
 (`seal/examples/great_seal.rs`), so that everyone can build and seal a release.
 They protect nothing. A Rook that is to protect something needs a Table of its
-own, whose public keys go into `user/src/round_table.rs`.
+own, whose public keys go into `user/src/round_table.rs`. The disks that the
+Makefile makes open with *open sesame*.
 
 Everything else that is secret is made at random on the machine it belongs to.

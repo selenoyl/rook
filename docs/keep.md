@@ -59,10 +59,13 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
   the Keep carries on; only a fault in the Keep's own code stops the
   machine. The log names the faulting address, whether it hit a stack
   guard, and which task was running.
-- **Hands out randomness.** A ChaCha20 CSPRNG, seeded at boot from the
-  CPU's hardware generator (RDSEED, else RDRAND), backs a `random` system
-  call. It rekeys on every draw, so earlier output can't be recovered from
-  a later key. Drawbridge's ephemeral keys are drawn from it.
+- **Hands out randomness.** A ChaCha20 CSPRNG backs a `random` system call. For
+  every draw, the Keep mixes in fresh numbers from the CPU's hardware generator
+  (RDSEED, else RDRAND), so that a virtual machine that was copied or set back
+  doesn't draw the same ones twice. It changes its key each time too, so earlier
+  output can't be recovered from a later key. On a CPU without such a generator
+  nobody gets any, as keys that could be guessed are worse than none. Then Rook
+  formats no disk, and Gabriel stays silent.
 
 ## Writs and messages
 
@@ -108,8 +111,8 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
 - **Updates a running task.** A task that may be updated has two sides, each
   with frames and room for an image. An **Update Writ** lets Raphael put a new
   image on the side that isn't in use, have the Keep take its hash, and switch
-  the task over, whatever it is doing. The side it left stays as it was, so he
-  can switch back. A program that is up and working says so by *checking in*,
+  the task over, whatever it is doing. The side it left keeps its image, so he can
+  switch back, but nothing that was in its memory. A program that is up and working says so by *checking in*,
   which is how he knows whether to. The self-check updates a running program
   and brings it back; see also [Services](services.md#raphael-sealed-updates).
 
@@ -124,7 +127,9 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
 - While the Keep and its programs start, the screen shows the crest, the name
   and the motto, and light runs out along the line under the name. The first
   program to write something gets the whole screen. That is the shell, and it
-  waits until two seconds have passed, so that there is time to look.
+  waits until two seconds have passed, so that there is time to look. If there is a
+  password to ask for, the porter has the Keep show the same art again, and writes
+  below it. That makes way too, as soon as another program writes something.
 - The crest, the name, the motto and the letters are kept as masks of how
   much of each pixel they cover, which is what makes the edges smooth. The
   Keep blends them into a picture in its own memory and copies the rows that
@@ -163,14 +168,14 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
 | `keep/src/sched.rs` | The scheduler: kernel and user tasks, address-space and kernel-stack switching, Writs, endpoints and message passing |
 | `keep/src/user.rs` | The Gatehouse ELF loader that builds a user program's address space |
 | `keep/src/syscall.rs` | The system calls, each argument and Writ checked |
-| `keep/src/random.rs` | The ChaCha20 CSPRNG, seeded from the CPU's hardware RNG |
+| `keep/src/random.rs` | The ChaCha20 CSPRNG, fed from the CPU's hardware RNG |
 | `keep/src/programs.rs` | The user programs' ELF images, embedded by `keep/build.rs` |
 | `keep/src/trap.rs` | What to do on each CPU exception |
 | `keep/src/screen.rs` | The screen: letters, art and the text console, in graphics or VGA text |
 | `keep/src/banner.rs` | The loading screen and the boot report |
 | `abi/` | The system-call interface (call numbers, errors, message and status encodings), shared by the Keep and the user programs |
-| `user/` | Rook's user programs: Michael the supervisor, `check` the ring-3 test program, `vault` the storage service, `gabriel` the messenger, `raphael` the healer, `ward` for testing updates, and `shell` the console; `ata.rs`, `tulip.rs`, `ne2000.rs` and `ps2.rs` in `user/src/` are the ring-3 disk, network and keyboard drivers. `user/src/sys.rs` is the other place `unsafe` is allowed |
-| `crypto/` | Rook's cryptography, from the specs: SHA-2, SHA-3/SHAKE, HMAC, HKDF, ChaCha20-Poly1305, X25519, Ed25519, ML-KEM-1024, ML-DSA-87, SLH-DSA, verified against the official vectors. No `unsafe`, no external crates |
+| `user/` | Rook's user programs: Michael the supervisor, `check` the ring-3 test program, `vault` the storage service, `gabriel` the messenger, `raphael` the healer, `porter` who sees what is typed, `ward` for testing updates, and `shell` the console; `ata.rs`, `tulip.rs`, `ne2000.rs` and `ps2.rs` in `user/src/` are the ring-3 disk, network and keyboard drivers. `user/src/sys.rs` is the other place `unsafe` is allowed |
+| `crypto/` | Rook's cryptography, from the specs: SHA-2, SHA-3/SHAKE, HMAC, HKDF, ChaCha20-Poly1305, BLAKE2b, Argon2id, X25519, Ed25519, ML-KEM-1024, ML-DSA-87, SLH-DSA, verified against the official vectors. No `unsafe`, no external crates |
 | `drawbridge/` | How two Rooks prove who they are and agree on keys: the first handshake with its code to compare, and resuming after that. Built on `crypto`. No `unsafe` |
 | `seal/` | The Great Seal: the Round Table policy and k-of-n Ed25519 + SLH-DSA signatures over software updates, built on `crypto`. No `unsafe` |
 | `remedy/` | Raphael's judgment: which release may run, its trial, going back, and getting a newer one from an ally. Host-tested, with power cuts. No `unsafe` |
@@ -179,10 +184,10 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
 | `courier/` | Courier: reliable, multi-stream delivery over a link that loses packets, each packet sealed. No `unsafe` |
 | `net/` | Packet framing: Ethernet, IPv4 and UDP, and nothing else. No `unsafe` |
 | `gatehouse/` | How bytes become the fields of a message, and back. Everything that reads a disk, a packet or a question goes through it. No `unsafe` |
-| `vault/` | The Vault: the filesystem, and the questions other programs may ask of it. Host-tested, with power cuts. No `unsafe` |
+| `vault/` | The Vault: the filesystem, its encryption and its lock, and the questions other programs may ask of it. Host-tested, with power cuts and someone who changes the disk. No `unsafe` |
 | `tools/screen_art.py` | Turns the crest and the fonts into what the Keep draws, in `keep/assets/` |
 | `assets/` | The Rook crest; Rufus, the watchman; and the fonts, [Cinzel](https://github.com/NDISCOVER/Cinzel) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), both under the SIL Open Font License |
 | `UNSAFE.md` | Every unsafe use, and why it is sound |
 | `tools/check.py` | Review checks: unsafe only in the low-level modules and listed in UNSAFE.md; the Keep under 10,000 lines |
-| `tools/stack.py` | Checks that nothing can run out of stack |
+| `tools/stack.py` | Checks that nothing can run out of stack, and that no secret stays behind on one |
 | `tests/` | The tests that run Rook in QEMU: booting, the shell, and allies on a network |

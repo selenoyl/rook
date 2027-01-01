@@ -1,13 +1,17 @@
-//! The shell: where a person talks to Rook. It reads the keyboard through a
-//! PS/2 driver, draws on the screen, keeps files in the Vault, and has a
-//! handful of commands that put the Keep through its paces. It gets by
-//! without a disk, so it is what the GRUB ISO boots into on a plain PC or VM.
+//! The shell: where a person talks to Rook. It gets their keys from the
+//! porter, draws on the screen, keeps files in the Vault, and has a handful
+//! of commands that put the Keep through its paces. It gets by without a
+//! disk, so it is what the GRUB ISO boots into on a plain PC or VM.
+//!
+//! It never sees a password. What takes one is the porter's to do, and the
+//! shell only asks him to. When he locks the Vault, it starts over with its
+//! memory as new, as there may be something from a file in it.
 //!
 //! It is an ordinary ring-3 task, and if it falls Michael brings it back:
 //! `crash` shows that.
 //!
 //! The Keep seeds its capability table at boot:
-//!   handle 0  an I/O Writ for the PS/2 keyboard ports
+//!   handle 0  ask the porter
 //!   handle 1  a Console Writ, for the screen
 //!   handle 2  ask Michael
 //!   handle 3  ask the Vault
@@ -19,18 +23,19 @@
 #![forbid(unsafe_code)]
 
 use core::fmt::{Arguments, Write};
+use files::Pager;
 use line::{History, read_line};
 use seal::{Approval, Kind, Manifest, RoundTable, SeatKeys, image_hash, verify_image};
 use user::TICKS_PER_SECOND;
 use user::abi::console::{
     DARK_GRAY, GOLD, GOLD_DARK, LIGHT_GRAY, LIGHT_GREEN, LIGHT_RED, LOADING, WHITE,
 };
-use user::abi::{INTERFACE, RELEASE, arg};
+use user::abi::{INTERFACE, RELEASE, arg, exit};
 use user::angels::{self, MAX_LIST, State};
 use user::console::Console;
-use user::ps2::Keyboard;
+use user::porter::{Porter, Wish};
 
-const KEYBOARD: u64 = 0;
+const KEYBOARD: Porter = Porter::through(0);
 const SCREEN: Console = Console::new(1);
 const MICHAEL: u64 = 2;
 
@@ -49,26 +54,28 @@ mod line;
 user::program!(main);
 
 fn main(arg: u64) -> ! {
-    // What it says first takes the place of the loading screen.
+    // What it says first takes the place of the loading screen, where the
+    // porter may still ask for the password.
     let _ = user::sleep(LOADING.saturating_sub(user::now()));
+    let _ = KEYBOARD.please(Wish::Screen);
     greet(arg);
-    let mut keyboard = Keyboard::new(KEYBOARD);
     let mut history = History::new();
     loop {
         SCREEN.colored(GOLD, "rook> ");
         SCREEN.color(WHITE);
         // A shell that gets this far works, as far as it can tell.
         let _ = user::check_in();
-        let line = read_line(&mut keyboard, &history);
+        let line = read_line(&history);
         SCREEN.color(LIGHT_GRAY);
         if let Some(line) = line {
             history.add(line);
-            run(line.text().trim(), &mut keyboard);
+            run(line.text().trim());
         }
     }
 }
 
-/// Say why the shell is new here, if it isn't just the machine starting.
+/// Say why the shell is new here, if it isn't just the machine starting, and
+/// what is wrong with the disk.
 fn greet(arg: u64) {
     let falls = arg::falls(arg);
     if falls > 0 {
@@ -87,9 +94,10 @@ fn greet(arg: u64) {
         }
         _ => {}
     }
+    files::greet();
 }
 
-const COMMANDS: [(&str, &str); 21] = [
+const COMMANDS: [(&str, &str); 24] = [
     ("help", "this list"),
     ("about", "what Rook is"),
     ("angels", "who stands watch"),
@@ -98,7 +106,10 @@ const COMMANDS: [(&str, &str); 21] = [
     ("write NAME", "write a file, from the lines you type"),
     ("remove NAME", "delete a file"),
     ("disk", "what the disk holds"),
-    ("format", "make a blank disk a Vault"),
+    ("format", "make a blank disk a Vault, with a password"),
+    ("lock", "lock the Vault, until someone types the password"),
+    ("password", "change the password"),
+    ("spare", "make a new spare key, for a forgotten password"),
     ("allies", "list the Rooks this one trusts"),
     ("castle NAME", "make another Rook on the network an ally"),
     ("forget NAME", "forget an ally"),
@@ -117,7 +128,7 @@ const COMMANDS: [(&str, &str); 21] = [
 ];
 
 /// Run one command line.
-fn run(line: &str, keyboard: &mut Keyboard) {
+fn run(line: &str) {
     let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
     let rest = rest.trim_start();
     match command {
@@ -125,14 +136,21 @@ fn run(line: &str, keyboard: &mut Keyboard) {
         "help" => help(),
         "about" => about(),
         "angels" => angel_list(),
-        "files" | "ls" => files::list(keyboard),
-        "read" | "cat" => files::read(keyboard, rest),
-        "write" => files::write(keyboard, rest),
+        "files" | "ls" => files::list(),
+        "read" | "cat" => files::read(rest),
+        "write" => files::write(rest),
         "remove" | "rm" => files::remove(rest),
         "disk" => files::disk(),
-        "format" => files::format(),
+        "format" => drop(porter(Wish::Format)),
+        "lock" => {
+            if porter(Wish::Lock) {
+                user::exit(exit::AGAIN);
+            }
+        }
+        "password" => drop(porter(Wish::Password)),
+        "spare" => drop(porter(Wish::Spare)),
         "allies" => allies::list(),
-        "castle" => allies::castle(keyboard, rest),
+        "castle" => allies::castle(rest),
         "forget" => allies::forget(rest),
         "update" => allies::update(),
         "crypto" => {
@@ -140,7 +158,7 @@ fn run(line: &str, keyboard: &mut Keyboard) {
             verdict(
                 crypto::self_test(),
                 format_args!(
-                    "SHA-2, SHA-3, ChaCha20-Poly1305, X25519, Ed25519,\n\
+                    "SHA-2, SHA-3, ChaCha20-Poly1305, Argon2id, X25519, Ed25519,\n\
                      \x20   ML-KEM-1024, ML-DSA-87 and SLH-DSA match their vectors"
                 ),
             );
@@ -185,16 +203,27 @@ fn failed(why: Arguments) {
     say!("{why}");
 }
 
+/// Have the porter do what takes a password. Returns whether he locked the
+/// Vault.
+fn porter(wish: Wish) -> bool {
+    KEYBOARD.please(wish).unwrap_or_else(|_| {
+        failed(format_args!("the porter doesn't answer"));
+        false
+    })
+}
+
 fn help() {
+    let mut page = Pager::new();
     for (command, what) in COMMANDS {
-        SCREEN.color(GOLD_DARK);
-        let _ = write!({ SCREEN }, "  {command:<12}");
-        SCREEN.color(LIGHT_GRAY);
-        say!("{what}");
+        page.color(GOLD_DARK);
+        let _ = write!(page, "  {command:<12}");
+        page.color(LIGHT_GRAY);
+        let _ = writeln!(page, "{what}");
     }
-    SCREEN.colored(
-        DARK_GRAY,
-        "  Up and Down recall lines, Ctrl-C drops one, Ctrl-L clears.\n",
+    page.color(DARK_GRAY);
+    let _ = writeln!(
+        page,
+        "  Up and Down recall lines, Ctrl-C drops one, Ctrl-L clears."
     );
 }
 
@@ -206,8 +235,9 @@ fn about() {
         "Rook is an operating system written from scratch in Rust, security first.\n\
          The Keep, its kernel, stays small; drivers, storage and this shell are\n\
          ordinary programs that can do only what the Keep gave them a Writ for.\n\
-         This shell holds six: the keyboard, the screen, and word with the Vault,\n\
-         Michael, Raphael and Gabriel."
+         This shell holds six: the screen, and word with the porter, the Vault,\n\
+         Michael, Raphael and Gabriel. Passwords are the porter's business, and\n\
+         it never sees one."
     );
     SCREEN.colored(
         DARK_GRAY,

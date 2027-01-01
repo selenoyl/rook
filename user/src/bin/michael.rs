@@ -5,7 +5,8 @@
 //! panics or gives up is started afresh, with its memory as new, and told
 //! how often it has fallen. If it keeps falling he lets it rest longer each
 //! time, so that it can't take up the whole machine. One that hasn't started
-//! yet is Raphael's to start.
+//! yet is Raphael's to start. And one that had secrets in its memory can ask
+//! to start over, to be rid of them: that is no fall.
 //!
 //! The Keep seeds his capability table at boot:
 //!   handle 0   listen: whoever asks gets the angel list
@@ -16,7 +17,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-use user::abi::status;
+use user::abi::{exit, status};
 use user::angels::{Angel, MAX_LIST, RECORD, ROSTER, State};
 use user::{Error, TICKS_PER_SECOND};
 
@@ -85,11 +86,18 @@ impl Post {
         match (status::kind(seen), status::detail(seen)) {
             (status::ALIVE, _) => self.state = Some(State::Standing),
             (status::HELD, _) => self.state = Some(State::Held),
-            (status::EXITED, 0) => {
+            (status::EXITED, exit::DONE) => {
                 if self.state != Some(State::Done) {
                     user::logln!("{} is done, and ended well", self.name);
                 }
                 self.state = Some(State::Done);
+            }
+            (status::EXITED, exit::AGAIN) => {
+                user::logln!("{} starts over, with its memory as new", self.name);
+                // It didn't fall, so it isn't told how often it has.
+                if user::restart(self.writ, 0).is_ok() {
+                    self.started = now;
+                }
             }
             _ => self.raise(now),
         }

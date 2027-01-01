@@ -1,14 +1,14 @@
 //! The Vault: Rook's filesystem.
 //!
-//! Small files and large ones, kept so that a power cut at any moment leaves
-//! every file either as it was or as it was to become, never in between. It
-//! sits on any [`BlockDevice`]: the ATA driver on a real machine, an array
-//! in the tests.
+//! Small files and large ones, encrypted, and kept so that a power cut at any
+//! moment leaves every file either as it was or as it was to become, never in
+//! between. It sits on any [`BlockDevice`]: the ATA driver on a real machine,
+//! an array in the tests.
 //!
 //! **Layout.** The disk starts with two copies of the directory, and the
-//! rest is files. A copy is a header block and 256 entries of 128 bytes. An
-//! entry holds a file's name, its length and up to eight runs of blocks,
-//! its extents.
+//! rest is files. A copy is a header block and 256 entries of 160 bytes. An
+//! entry holds a file's name, its length, its key and up to eight runs of
+//! blocks, its extents.
 //!
 //! **Changing a file** never touches the old one. The new bytes go to free
 //! blocks. Once they are safely on the disk, the entry is changed in memory
@@ -19,6 +19,18 @@
 //!
 //! **Free space** isn't stored. It is whatever no entry claims, so it can't
 //! disagree with the directory.
+//!
+//! **Encryption** is ChaCha20-Poly1305, which also shows whether anything was
+//! changed. No key ever encrypts two things in the same way: a file gets a
+//! new key each time it is written, and so does the directory. The files'
+//! keys are in the directory. The directory's comes from the master key, and
+//! that one from the password, as [`lock`] tells.
+//!
+//! **Whoever has the disk but not the password** learns how large it is, how
+//! much of it was ever used, and when it changes if they look again and again.
+//! They can't read a name or a byte of a file, nor change one without the
+//! Vault noticing. But they can put back an older state of the whole disk,
+//! and nothing on the disk itself could show that.
 //!
 //! **The disk is untrusted.** Every number read from it is checked before
 //! the directory is used at all. A disk that holds something else is never
@@ -34,13 +46,18 @@
 
 pub mod client;
 mod directory;
+mod lock;
 mod names;
 pub mod service;
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use directory::{File, MAX_FILES, MIN_BLOCKS, Vault};
+pub use directory::{DATA, File, MAX_FILES, MIN_BLOCKS, Vault};
+pub use lock::{Locksmith, MAX_PASSWORD, MIN_PASSWORD, Random, SpareKey};
 pub use names::{Area, MAX_NAME, Name};
+
+/// How each copy of the directory starts.
+const MAGIC: &[u8; 8] = b"ROOKVLT3";
 
 /// Bytes in a block. The disk is read and written a block at a time.
 pub const BLOCK: usize = 512;
@@ -93,10 +110,23 @@ pub enum Error {
     Silent = 15,
     /// The file is longer than whoever asks has room for.
     TooLong = 16,
+    /// Nobody has opened the Vault with its password yet.
+    Locked = 17,
+    /// That is neither the password nor the spare key.
+    WrongPassword = 18,
+    /// Nobody may choose so short a password, or so long a one.
+    BadPassword = 19,
+    /// The password is right, but what the disk holds isn't what the Vault
+    /// wrote there.
+    Altered = 20,
+    /// The disk holds a Vault from before they were encrypted.
+    Outdated = 21,
+    /// The machine has no source of random numbers, so no key can be made.
+    NoRandom = 22,
 }
 
 impl Error {
-    const ALL: [Error; 16] = [
+    const ALL: [Error; 22] = [
         Error::Device,
         Error::NoDisk,
         Error::Blank,
@@ -113,16 +143,21 @@ impl Error {
         Error::BadQuestion,
         Error::Silent,
         Error::TooLong,
+        Error::Locked,
+        Error::WrongPassword,
+        Error::BadPassword,
+        Error::Altered,
+        Error::Outdated,
+        Error::NoRandom,
     ];
 
     fn from_byte(byte: u8) -> Option<Error> {
         Error::ALL.into_iter().find(|&e| e as u8 == byte)
     }
-}
 
-impl core::fmt::Display for Error {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        f.write_str(match self {
+    /// What it means, in a few words for a person.
+    pub fn text(self) -> &'static str {
+        match self {
             Error::Device => "the disk failed to read or write",
             Error::NoDisk => "there is no disk",
             Error::Blank => "the disk is blank",
@@ -139,7 +174,19 @@ impl core::fmt::Display for Error {
             Error::BadQuestion => "the Vault did not understand",
             Error::Silent => "the Vault doesn't answer",
             Error::TooLong => "the file is too long for that",
-        })
+            Error::Locked => "the Vault is locked",
+            Error::WrongPassword => "that is not the password",
+            Error::BadPassword => "a password has 8 to 128 characters",
+            Error::Altered => "what is on the disk is not what Rook wrote there",
+            Error::Outdated => "the disk holds a Vault of an older Rook, which is not encrypted",
+            Error::NoRandom => "this processor has no random numbers to make keys from",
+        }
+    }
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        f.write_str(self.text())
     }
 }
 

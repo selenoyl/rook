@@ -1,30 +1,44 @@
 //! The directory: where every file is, and how that changes.
 
+use crate::lock::{KEY, Lock, Locksmith, NONCE, Random, Secret, SpareKey, TAG, draw};
 use crate::names::{Area, Name};
-use crate::{BLOCK, BlockDevice, Error};
+use crate::{BLOCK, BlockDevice, Error, MAGIC};
+use crypto::{aead_open, aead_seal, derive_key_sha512, wipe};
 use gatehouse::{Reader, Writer};
 
 /// The most files a Vault holds.
 pub const MAX_FILES: usize = 256;
 /// The smallest disk that can hold a Vault: 128 KiB.
 pub const MIN_BLOCKS: u64 = 256;
+/// Bytes of a file in each of its blocks. The rest of the block is a tag,
+/// which shows whether they are still what was written.
+pub const DATA: usize = BLOCK - TAG;
 /// The most runs of blocks one file may be in.
 const MAX_EXTENTS: usize = 8;
 /// Files that may be arriving at once.
 pub(crate) const MAX_UPLOADS: usize = 4;
 
-/// Bytes in an entry, and how many entries there are to a block.
-const ENTRY: usize = 128;
-const PER_BLOCK: usize = BLOCK / ENTRY;
-const ENTRY_BLOCKS: usize = MAX_FILES / PER_BLOCK;
-/// Bytes in a block, as offsets into a file count them.
-const BYTES: u64 = BLOCK as u64;
+/// Bytes in an entry, and how many blocks all of them take up.
+const ENTRY: usize = 160;
+const ENTRY_BLOCKS: usize = MAX_FILES * ENTRY / BLOCK;
+const _: () = assert!(ENTRY_BLOCKS * BLOCK == MAX_FILES * ENTRY);
+/// Bytes of a file in a block, as offsets into the file count them.
+const BYTES: u64 = DATA as u64;
 /// Blocks in one copy of the directory: a header, then the entries.
-const COPY_BLOCKS: u64 = 1 + ENTRY_BLOCKS as u64;
+pub(crate) const COPY_BLOCKS: u64 = 1 + ENTRY_BLOCKS as u64;
 /// Files start after the two copies.
 const FIRST_BLOCK: u32 = 2 * COPY_BLOCKS as u32;
 
-const MAGIC: &[u8; 8] = b"ROOKVLT2";
+/// How a Vault began before they were encrypted.
+const OLD_MAGIC: &[u8; 8] = b"ROOKVLT2";
+/// The first block of a disk that is being formatted. If the power goes now,
+/// there is still nothing on it that anyone would miss.
+const UNFINISHED: [u8; BLOCK] = {
+    let mut block = [0; BLOCK];
+    let (start, _) = block.split_at_mut(MAGIC.len());
+    start.copy_from_slice(MAGIC);
+    block
+};
 
 /// A run of blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,8 +55,9 @@ impl Extent {
 type Entry = [u8; ENTRY];
 const FREE: Entry = [0; ENTRY];
 
-/// A file, as the directory describes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A file, as the directory describes it. It can't be printed, because of its
+/// key.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct File {
     pub area: Area,
     pub name: Name,
@@ -51,6 +66,8 @@ pub struct File {
     /// Different each time the file is written, so that someone who reads it
     /// in parts can tell if it was replaced in between.
     pub stamp: u64,
+    /// Made for this file, and a new one each time it is written.
+    key: [u8; KEY],
     extents: [Extent; MAX_EXTENTS],
 }
 
@@ -60,7 +77,7 @@ fn blocks_for(length: u64) -> u64 {
 }
 
 impl File {
-    /// name [32] ‖ area u8 ‖ 7 zeros ‖ length u64 ‖ stamp u64
+    /// name [32] ‖ area u8 ‖ 7 zeros ‖ length u64 ‖ stamp u64 ‖ key [32]
     ///   ‖ 8 × (start u32 ‖ count u32) ‖ 8 zeros
     fn to_entry(self) -> Entry {
         let mut entry = FREE;
@@ -69,6 +86,7 @@ impl File {
         let _ = out.put(&[self.area as u8, 0, 0, 0, 0, 0, 0, 0]);
         let _ = out.put(&self.length.to_le_bytes());
         let _ = out.put(&self.stamp.to_le_bytes());
+        let _ = out.put(&self.key);
         for extent in self.extents {
             let _ = out.put(&extent.start.to_le_bytes());
             let _ = out.put(&extent.count.to_le_bytes());
@@ -85,6 +103,7 @@ impl File {
         let zeros = from.array::<7>()?;
         let length = from.u64()?;
         let stamp = from.u64()?;
+        let key = *from.array()?;
         let mut extents = [Extent::NONE; MAX_EXTENTS];
         let mut held: u64 = 0;
         let mut last = false;
@@ -110,6 +129,7 @@ impl File {
             name,
             length,
             stamp,
+            key,
             extents,
         })
     }
@@ -127,11 +147,41 @@ impl File {
     }
 }
 
+/// The nonce for a file's `index`th block. The file's key is for nothing
+/// else, and no block is written a second time under it.
+fn nonce(index: u64) -> [u8; 12] {
+    let mut nonce = [0; 12];
+    if let Some(last) = nonce.last_chunk_mut() {
+        *last = index.to_le_bytes();
+    }
+    nonce
+}
+
 /// A file that is arriving. Nothing else knows of it until it is complete.
 struct Upload {
     file: File,
     /// Bytes that have arrived.
     done: u64,
+}
+
+impl Upload {
+    /// Write the next part of the file.
+    fn add(&mut self, disk: &mut impl BlockDevice, part: &[u8]) -> Result<(), Error> {
+        for bytes in part.chunks(DATA) {
+            let index = self.done / BYTES;
+            let place = self.file.block(index).ok_or(Error::BadUpload)?;
+            let mut block = [0; BLOCK];
+            for (slot, &byte) in block.iter_mut().zip(bytes) {
+                *slot = byte;
+            }
+            if let Some((data, tag)) = block.split_last_chunk_mut() {
+                *tag = aead_seal(&self.file.key, &nonce(index), &[], data);
+            }
+            disk.write_block(place, &block)?;
+            self.done = self.done.saturating_add(bytes.len() as u64);
+        }
+        Ok(())
+    }
 }
 
 /// Every run of blocks in use, in order.
@@ -202,8 +252,9 @@ impl Used {
 }
 
 /// An open Vault. It doesn't keep the disk: each call that needs it takes
-/// it. If one fails with [`Error::Device`] while changing a file, what is on
-/// the disk isn't known any more, and the Vault must be opened again.
+/// it. If the disk fails in the middle of a change, the Vault sees what it
+/// holds now. If it can't even be read, the Vault is no longer
+/// [settled](Vault::is_settled), and its files must be left alone until it is.
 pub struct Vault {
     blocks: u32,
     /// The generation of the copy that counts, and which copy that is. The
@@ -211,52 +262,110 @@ pub struct Vault {
     generation: u64,
     current: usize,
     entries: [Entry; MAX_FILES],
-    /// For each copy, a bit for every block of entries that isn't yet as it
-    /// is in memory.
-    stale: [u64; 2],
     uploads: [Option<Upload>; MAX_UPLOADS],
+    lock: Lock,
+    /// The master key.
+    master: Secret,
+    random: Random,
+    /// Whether these entries are the ones on the disk.
+    settled: bool,
 }
 
 impl Vault {
-    /// Open the Vault on `disk`, and check all of its directory. If there is
-    /// none, the error says what there is instead.
-    pub fn open(disk: &mut impl BlockDevice) -> Result<Vault, Error> {
-        if disk.blocks() < MIN_BLOCKS {
-            return Err(Error::TooSmall);
+    /// What is on this disk: a Vault that is [`Locked`](Error::Locked), or
+    /// why there is none.
+    pub fn look(disk: &mut impl BlockDevice) -> Error {
+        newest(disk).err().unwrap_or(Error::Locked)
+    }
+
+    /// Open the Vault on `disk` with its password or its spare key, and check
+    /// all of its directory.
+    pub fn open(
+        disk: &mut impl BlockDevice,
+        password: &[u8],
+        smith: &mut Locksmith,
+    ) -> Result<Vault, Error> {
+        let newest = newest(disk)?;
+        let master = newest.header.lock.open(password, smith)?;
+        let mut vault = Vault::new(
+            newest.header.blocks,
+            newest.header.lock,
+            master,
+            smith.random,
+        );
+        vault.load(disk, &newest)?;
+        // If the other copy can't be had, this one will do.
+        if !newest.alike {
+            let _ = vault.save(disk, 1);
         }
-        match (read_copy(disk, 0), read_copy(disk, 1)) {
-            (Ok(a), Ok(b)) if b.generation > a.generation => Ok(b),
-            (Ok(a), _) => Ok(a),
-            (_, Ok(b)) => Ok(b),
-            (Err(Error::Foreign), Err(Error::Foreign)) => Err(match is_blank(disk)? {
-                true => Error::Blank,
-                false => Error::Foreign,
-            }),
-            (Err(Error::Foreign), Err(e)) | (Err(e), _) => Err(e),
-        }
+        Ok(vault)
     }
 
     /// Put an empty Vault on a blank disk. Any other is refused, and left as
-    /// it is.
-    pub fn format(disk: &mut impl BlockDevice) -> Result<Vault, Error> {
+    /// it is. Returns the spare key too, which can't be had again.
+    pub fn format(
+        disk: &mut impl BlockDevice,
+        password: &[u8],
+        smith: &mut Locksmith,
+    ) -> Result<(Vault, SpareKey), Error> {
         if disk.blocks() < MIN_BLOCKS {
             return Err(Error::TooSmall);
         }
         if !is_blank(disk)? {
             return Err(Error::Foreign);
         }
-        let mut vault = Vault {
-            blocks: u32::try_from(disk.blocks()).unwrap_or(u32::MAX),
+        let master = Secret(draw(smith.random)?);
+        let (lock, spare) = Lock::new(&master, password, smith)?;
+        let blocks = u32::try_from(disk.blocks()).unwrap_or(u32::MAX);
+        let mut vault = Vault::new(blocks, lock, master, smith.random);
+        disk.write_block(0, &UNFINISHED)?;
+        disk.flush()?;
+        vault.save(disk, 2)?;
+        Ok((vault, spare))
+    }
+
+    fn new(blocks: u32, lock: Lock, master: Secret, random: Random) -> Vault {
+        Vault {
+            blocks,
             generation: 0,
             current: 1,
             entries: [FREE; MAX_FILES],
-            stale: [u64::MAX; 2],
             uploads: [const { None }; MAX_UPLOADS],
-        };
-        // Once for each copy.
-        vault.store(disk)?;
-        vault.store(disk)?;
-        Ok(vault)
+            lock,
+            master,
+            random,
+            settled: false,
+        }
+    }
+
+    /// Whether this opens the Vault too: nothing if it does, or else
+    /// [`WrongPassword`](Error::WrongPassword).
+    pub fn recognizes(&self, password: &[u8], smith: &mut Locksmith) -> Result<(), Error> {
+        self.lock.open(password, smith).map(|_| ())
+    }
+
+    /// Change the password. The old one doesn't open this disk any more,
+    /// though it still opens any copy of it that was made before.
+    pub fn set_password(
+        &mut self,
+        disk: &mut impl BlockDevice,
+        password: &[u8],
+        smith: &mut Locksmith,
+    ) -> Result<(), Error> {
+        self.lock = self.lock.with_password(&self.master, password, smith)?;
+        self.save(disk, 2)
+    }
+
+    /// Make a new spare key. The old one doesn't open this disk any more.
+    pub fn new_spare(
+        &mut self,
+        disk: &mut impl BlockDevice,
+        smith: &mut Locksmith,
+    ) -> Result<SpareKey, Error> {
+        let (lock, spare) = self.lock.with_spare(&self.master, smith)?;
+        self.lock = lock;
+        self.save(disk, 2)?;
+        Ok(spare)
     }
 
     /// How many blocks the disk has for files.
@@ -313,10 +422,14 @@ impl Vault {
         let mut room = out.get_mut(..want).unwrap_or_default();
         while !room.is_empty() {
             let mut block = [0; BLOCK];
-            let place = file.block(at / BYTES).ok_or(Error::Damaged)?;
+            let index = at / BYTES;
+            let place = file.block(index).ok_or(Error::Damaged)?;
             disk.read_block(place, &mut block)?;
-            let bytes = block.get((at % BYTES) as usize..);
-            let bytes = bytes.unwrap_or_default();
+            let (data, tag) = block.split_last_chunk_mut().ok_or(Error::Damaged)?;
+            if !aead_open(&file.key, &nonce(index), &[], data, tag) {
+                return Err(Error::Altered);
+            }
+            let bytes = data.get((at % BYTES) as usize..).unwrap_or_default();
             let (now, later) = room.split_at_mut(bytes.len().min(room.len()));
             for (slot, &byte) in now.iter_mut().zip(bytes) {
                 *slot = byte;
@@ -344,6 +457,7 @@ impl Vault {
             name: *name,
             length,
             stamp: 0,
+            key: draw(self.random)?,
             extents: self.allocate(blocks_for(length))?,
         };
         if let Some(upload) = self.uploads.get_mut(slot) {
@@ -353,7 +467,9 @@ impl Vault {
     }
 
     /// Add the next part to the upload `slot`. Each part follows the last
-    /// one and, but for the last of all, is a whole number of blocks.
+    /// one and, but for the last of all, is a multiple of [`DATA`]. If the
+    /// disk fails, the upload is dropped: otherwise that part could come
+    /// again with other bytes in it, and be encrypted in the same way.
     pub fn put(
         &mut self,
         disk: &mut impl BlockDevice,
@@ -361,25 +477,19 @@ impl Vault {
         offset: u64,
         part: &[u8],
     ) -> Result<(), Error> {
-        let upload = self.uploads.get_mut(slot).and_then(Option::as_mut);
-        let upload = upload.ok_or(Error::BadUpload)?;
+        let slot = self.uploads.get_mut(slot).ok_or(Error::BadUpload)?;
+        let upload = slot.as_mut().ok_or(Error::BadUpload)?;
         let left = upload.file.length.saturating_sub(upload.done);
         let length = part.len() as u64;
-        let fits = length == left || (length < left && part.len().is_multiple_of(BLOCK));
+        let fits = length == left || (length < left && part.len().is_multiple_of(DATA));
         if offset != upload.done || !fits {
             return Err(Error::BadUpload);
         }
-        for bytes in part.chunks(BLOCK) {
-            let mut block = [0; BLOCK];
-            for (slot, &byte) in block.iter_mut().zip(bytes) {
-                *slot = byte;
-            }
-            let index = upload.done / BYTES;
-            let place = upload.file.block(index).ok_or(Error::BadUpload)?;
-            disk.write_block(place, &block)?;
-            upload.done = upload.done.saturating_add(bytes.len() as u64);
+        let added = upload.add(disk, part);
+        if added.is_err() {
+            *slot = None;
         }
-        Ok(())
+        added
     }
 
     /// The upload `slot` is complete: from now on it is the file by that
@@ -453,107 +563,98 @@ impl Vault {
         if let Some(slot) = self.entries.get_mut(index) {
             *slot = entry;
         }
-        for stale in &mut self.stale {
-            *stale |= bit(index / PER_BLOCK);
+        self.save(disk, 1)
+    }
+
+    /// Write this many copies of the directory: both, if nothing may be left
+    /// of what the older one says. If that fails, see what the disk holds.
+    fn save(&mut self, disk: &mut impl BlockDevice, copies: usize) -> Result<(), Error> {
+        for _ in 0..copies {
+            self.settled = false;
+            if let Err(why) = self.store(disk) {
+                let _ = self.settle(disk);
+                return Err(why);
+            }
         }
-        self.store(disk)
+        Ok(())
     }
 
     /// Write the directory over the older copy, which from then on is the
     /// one that counts.
     fn store(&mut self, disk: &mut impl BlockDevice) -> Result<(), Error> {
         let next = self.current ^ 1;
-        let stale = self.stale.get_mut(next).ok_or(Error::Damaged)?;
+        let mut header = Header {
+            generation: self.generation.saturating_add(1),
+            blocks: self.blocks,
+            lock: self.lock,
+            salt: draw(self.random)?,
+            tag: [0; TAG],
+        };
+        let mut entries = self.entries;
+        header.tag = aead_seal(
+            &header.key(&self.master).0,
+            &NONCE,
+            covered(&header.to_block(0)),
+            entries.as_flattened_mut(),
+        );
+        let mut checksum = Checksum::of(&header.to_block(0));
         let header_at = COPY_BLOCKS.saturating_mul(next as u64);
         let mut at = header_at;
-        for (i, entries) in self.entries.as_chunks::<PER_BLOCK>().0.iter().enumerate() {
+        for block in entries.as_flattened().as_chunks().0 {
             at = at.saturating_add(1);
-            if *stale & bit(i) != 0
-                && let Some(block) = entries.as_flattened().first_chunk()
-            {
-                disk.write_block(at, block)?;
-            }
+            disk.write_block(at, block)?;
+            checksum.add(block);
         }
         // The header comes last, as it says that the entries are there, and
         // so are the files they speak of.
         disk.flush()?;
-        let generation = self.generation.saturating_add(1);
-        let header = header(generation, self.blocks, &self.entries);
-        disk.write_block(header_at, &header)?;
+        disk.write_block(header_at, &header.to_block(checksum.value()))?;
         disk.flush()?;
-        *stale = 0;
         self.current = next;
-        self.generation = generation;
+        self.generation = header.generation;
+        self.settled = true;
         Ok(())
     }
-}
 
-/// The bit for block `index` of the entries.
-fn bit(index: usize) -> u64 {
-    u32::try_from(index)
-        .ok()
-        .and_then(|index| 1u64.checked_shl(index))
-        .unwrap_or(0)
-}
-
-/// The header of a copy of the directory:
-/// magic [8] ‖ generation u64 ‖ blocks u32 ‖ checksum u32 ‖ zeros
-fn header(generation: u64, blocks: u32, entries: &[Entry; MAX_FILES]) -> [u8; BLOCK] {
-    let with = |checksum: u32| {
-        let mut header = [0; BLOCK];
-        let mut out = Writer::new(&mut header);
-        let _ = out.put(MAGIC);
-        let _ = out.put(&generation.to_le_bytes());
-        let _ = out.put(&blocks.to_le_bytes());
-        let _ = out.put(&checksum.to_le_bytes());
-        header
-    };
-    with(crc32([with(0).as_slice(), entries.as_flattened()]))
-}
-
-/// Read one copy of the directory and check all of it. `Foreign` if there is
-/// none, `Damaged` if there is but it is not whole.
-fn read_copy(disk: &mut impl BlockDevice, copy: usize) -> Result<Vault, Error> {
-    let mut at = COPY_BLOCKS.saturating_mul(copy as u64);
-    let mut found = [0; BLOCK];
-    disk.read_block(at, &mut found)?;
-    let mut from = Reader(&found);
-    if from.array() != Some(MAGIC) {
-        return Err(Error::Foreign);
+    /// Whether the Vault knows what the disk holds.
+    pub fn is_settled(&self) -> bool {
+        self.settled
     }
-    let (Some(generation), Some(blocks)) = (from.u64(), from.u32()) else {
-        return Err(Error::Damaged);
-    };
-    let mut entries = [FREE; MAX_FILES];
-    for entries in entries.as_chunks_mut::<PER_BLOCK>().0 {
-        at = at.saturating_add(1);
-        if let Some(block) = entries.as_flattened_mut().first_chunk_mut() {
+
+    /// Read the directory again. Whatever was arriving is dropped.
+    pub fn settle(&mut self, disk: &mut impl BlockDevice) -> Result<(), Error> {
+        let newest = newest(disk)?;
+        self.load(disk, &newest)
+    }
+
+    /// Read the directory from the copy that counts.
+    fn load(&mut self, disk: &mut impl BlockDevice, newest: &Newest) -> Result<(), Error> {
+        let Newest { copy, header, .. } = newest;
+        self.settled = false;
+        self.uploads = [const { None }; MAX_UPLOADS];
+        let mut at = COPY_BLOCKS.saturating_mul(*copy as u64);
+        for block in self.entries.as_flattened_mut().as_chunks_mut().0 {
+            at = at.saturating_add(1);
             disk.read_block(at, block)?;
         }
+        let authentic = aead_open(
+            &header.key(&self.master).0,
+            &NONCE,
+            covered(&header.to_block(0)),
+            self.entries.as_flattened_mut(),
+            &header.tag,
+        );
+        self.blocks = header.blocks;
+        if !authentic || !self.sound() {
+            return Err(Error::Altered);
+        }
+        self.generation = header.generation;
+        self.current = *copy;
+        self.lock = header.lock;
+        self.settled = true;
+        Ok(())
     }
-    let vault = Vault {
-        blocks,
-        generation,
-        current: copy,
-        entries,
-        // Nothing is known of the other copy.
-        stale: if copy == 0 {
-            [0, u64::MAX]
-        } else {
-            [u64::MAX, 0]
-        },
-        uploads: [const { None }; MAX_UPLOADS],
-    };
-    let whole = found == header(generation, blocks, &vault.entries);
-    let fits = u64::from(blocks) >= MIN_BLOCKS && u64::from(blocks) <= disk.blocks();
-    if whole && fits && vault.sound() {
-        Ok(vault)
-    } else {
-        Err(Error::Damaged)
-    }
-}
 
-impl Vault {
     /// Whether every entry makes sense, no two files have the same name, and
     /// no block is in two files.
     fn sound(&self) -> bool {
@@ -566,6 +667,137 @@ impl Vault {
             && self.files().all(one_each)
             && Used::of(self.files()).disjoint()
     }
+}
+
+impl Drop for Vault {
+    fn drop(&mut self) {
+        wipe(self.entries.as_flattened_mut());
+        for upload in self.uploads.iter_mut().flatten() {
+            wipe(&mut upload.file.key);
+        }
+    }
+}
+
+/// The header of a copy of the directory.
+struct Header {
+    /// The whole copy with the highest one counts.
+    generation: u64,
+    /// The size of the disk.
+    blocks: u32,
+    lock: Lock,
+    /// The entries are encrypted under a key made from this and the master
+    /// key. It is a new one each time.
+    salt: [u8; KEY],
+    tag: [u8; TAG],
+}
+
+/// How much of a header there is before the tag, which covers that too.
+const COVERED: usize = MAGIC.len() + 8 + 4 + Lock::LEN + KEY;
+
+fn covered(header: &[u8; BLOCK]) -> &[u8] {
+    header.get(..COVERED).unwrap_or_default()
+}
+
+impl Header {
+    /// magic [8] ‖ generation u64 ‖ blocks u32 ‖ lock ‖ salt [32] ‖ tag [16]
+    ///   ‖ checksum u32 ‖ zeros
+    fn to_block(&self, checksum: u32) -> [u8; BLOCK] {
+        let mut block = [0; BLOCK];
+        let mut out = Writer::new(&mut block);
+        let _ = out.put(MAGIC);
+        let _ = out.put(&self.generation.to_le_bytes());
+        let _ = out.put(&self.blocks.to_le_bytes());
+        let _ = self.lock.write(&mut out);
+        let _ = out.put(&self.salt);
+        let _ = out.put(&self.tag);
+        let _ = out.put(&checksum.to_le_bytes());
+        block
+    }
+
+    /// Read a header. The checksum is for whoever has the entries too.
+    fn from_block(block: &[u8; BLOCK]) -> Result<Header, Error> {
+        if *block == UNFINISHED {
+            return Err(Error::Blank);
+        }
+        let mut from = Reader(block);
+        match from.array() {
+            Some(MAGIC) => {}
+            Some(OLD_MAGIC) => return Err(Error::Outdated),
+            _ => return Err(Error::Foreign),
+        }
+        let mut read = || {
+            Some(Header {
+                generation: from.u64()?,
+                blocks: from.u32()?,
+                lock: Lock::read(&mut from)?,
+                salt: *from.array()?,
+                tag: *from.array()?,
+            })
+        };
+        read().ok_or(Error::Damaged)
+    }
+
+    /// The key for the entries that come with this header.
+    fn key(&self, master: &Secret) -> Secret {
+        let what = b"Rook Vault directory";
+        Secret(derive_key_sha512(&self.salt, &master.0, what))
+    }
+}
+
+/// The copy of the directory that counts.
+struct Newest {
+    copy: usize,
+    header: Header,
+    /// Whether the other one is whole too, and has the same lock. If not,
+    /// perhaps an old password still opens it.
+    alike: bool,
+}
+
+/// Find the newest copy that is whole. If there is none, the error says what
+/// there is instead.
+fn newest(disk: &mut impl BlockDevice) -> Result<Newest, Error> {
+    if disk.blocks() < MIN_BLOCKS {
+        return Err(Error::TooSmall);
+    }
+    let (copy, header, other) = match (read_copy(disk, 0), read_copy(disk, 1)) {
+        (Ok(a), Ok(b)) if b.generation > a.generation => (1, b, Some(a)),
+        (Ok(a), b) => (0, a, b.ok()),
+        (_, Ok(b)) => (1, b, None),
+        (Err(Error::Foreign), Err(Error::Foreign)) => {
+            return Err(match is_blank(disk)? {
+                true => Error::Blank,
+                false => Error::Foreign,
+            });
+        }
+        (Err(Error::Foreign), Err(e)) | (Err(e), _) => return Err(e),
+    };
+    let alike = other.is_some_and(|other| other.lock == header.lock);
+    Ok(Newest {
+        copy,
+        header,
+        alike,
+    })
+}
+
+/// Read one copy of the directory, and return its header if all of it is
+/// whole. `Foreign` if there is none, `Damaged` if there is but it was cut
+/// short. That nobody changed it shows only once there is a key.
+fn read_copy(disk: &mut impl BlockDevice, copy: usize) -> Result<Header, Error> {
+    let mut at = COPY_BLOCKS.saturating_mul(copy as u64);
+    let mut found = [0; BLOCK];
+    disk.read_block(at, &mut found)?;
+    let header = Header::from_block(&found)?;
+    let mut checksum = Checksum::of(&header.to_block(0));
+    for _ in 0..ENTRY_BLOCKS {
+        let mut block = [0; BLOCK];
+        at = at.saturating_add(1);
+        disk.read_block(at, &mut block)?;
+        checksum.add(&block);
+    }
+    let whole = found == header.to_block(checksum.value());
+    let size = u64::from(header.blocks);
+    let fits = size >= MIN_BLOCKS && size <= disk.blocks();
+    (whole && fits).then_some(header).ok_or(Error::Damaged)
 }
 
 /// Whether the disk looks as if nothing was ever written to it: all zeros
@@ -581,6 +813,9 @@ fn is_blank(disk: &mut impl BlockDevice) -> Result<bool, Error> {
     for at in start.chain(end).chain(spread) {
         let mut block = [0; BLOCK];
         disk.read_block(at, &mut block)?;
+        if at == 0 && block == UNFINISHED {
+            return Ok(true);
+        }
         if block != [0; BLOCK] {
             return Ok(false);
         }
@@ -589,15 +824,28 @@ fn is_blank(disk: &mut impl BlockDevice) -> Result<bool, Error> {
 }
 
 /// CRC-32, as in Ethernet and zip files. It finds writes that were cut
-/// short. It is no defense against someone who means to fool it.
-fn crc32<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u32 {
-    let mut crc = u32::MAX;
-    for &byte in parts.into_iter().flatten() {
-        let [low, ..] = crc.to_le_bytes();
-        let step = CRC_TABLE.get(usize::from(low ^ byte)).copied();
-        crc = (crc >> 8) ^ step.unwrap_or_default();
+/// short, even while the Vault is locked. It is no defense against someone
+/// who means to fool it: that is what the tags are for.
+struct Checksum(u32);
+
+impl Checksum {
+    fn of(bytes: &[u8]) -> Checksum {
+        let mut checksum = Checksum(u32::MAX);
+        checksum.add(bytes);
+        checksum
     }
-    !crc
+
+    fn add(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            let [low, ..] = self.0.to_le_bytes();
+            let step = CRC_TABLE.get(usize::from(low ^ byte)).copied();
+            self.0 = (self.0 >> 8) ^ step.unwrap_or_default();
+        }
+    }
+
+    fn value(&self) -> u32 {
+        !self.0
+    }
 }
 
 // Worked out by the compiler, which would notice an index out of range.
@@ -626,19 +874,31 @@ pub(crate) mod for_tests {
         pub fn current_copy(&self) -> usize {
             self.current
         }
+
+        /// The directory as it is encrypted on the disk.
+        pub fn entries_mut(&mut self) -> &mut [u8] {
+            self.entries.as_flattened_mut()
+        }
+
+        /// Write it out, whatever it says.
+        pub fn store_anyway(&mut self, disk: &mut impl BlockDevice) {
+            self.store(disk).unwrap();
+        }
     }
 
     pub fn crc(bytes: &[u8]) -> u32 {
-        crc32([bytes])
+        Checksum::of(bytes).value()
     }
 
-    /// Write a header that vouches for the entries in the copy at the start
-    /// of `image`, whatever they say.
-    pub fn vouch(image: &mut [[u8; BLOCK]], blocks: u32) {
-        let mut entries = [FREE; MAX_FILES];
-        let found = image[1..COPY_BLOCKS as usize].as_flattened();
-        entries.as_flattened_mut().copy_from_slice(found);
-        image[0] = header(1 << 40, blocks, &entries);
+    /// Make the checksum in the header of the first copy right again, if that
+    /// still is one.
+    pub fn vouch(image: &mut [[u8; BLOCK]]) {
+        let Ok(header) = Header::from_block(&image[0]) else {
+            return;
+        };
+        let mut checksum = Checksum::of(&header.to_block(0));
+        checksum.add(image[1..COPY_BLOCKS as usize].as_flattened());
+        image[0] = header.to_block(checksum.value());
     }
 
     pub const COPY: usize = COPY_BLOCKS as usize;

@@ -74,6 +74,9 @@ impl Host for Linux {
     fn log(&self, line: Arguments) {
         eprintln!("{line}");
     }
+
+    /// Nobody here ever locks his Vault.
+    fn forget(&mut self) {}
 }
 
 /// He is asked as the shell would ask him.

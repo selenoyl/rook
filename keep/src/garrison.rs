@@ -7,20 +7,20 @@
 //! A task that may be updated has two sides, each with its own frames and
 //! room for an image. It runs on one of them. A new image is staged on the
 //! other, measured there, and then run from there. The side the task left
-//! stays as it was, so it can go back.
+//! keeps its image, so it can go back, but nothing that was in its memory.
 
 #![forbid(unsafe_code)]
 
-use crate::arch::paging::AddressSpace;
+use crate::arch::paging::{self, AddressSpace};
 use crate::arch::sync::Exclusive;
-use crate::frames::{Frames, Pool};
+use crate::frames::{FRAME, Frames, Pool};
 use crate::sched::{self, MAX_TASKS, Writ};
 use crate::user::{self, LoadError, Program};
 use abi::{Error, HASH_LEN, MAX_IMAGE, arg};
 use crypto::{Sha3_256, sha3_256};
 
 /// The frames of one side: 1.5 MiB, for a stack, the page tables, and an
-/// image with its data.
+/// image with its data. A recruit can ask for more.
 const SIDE_FRAMES: u64 = 384;
 /// Room for the images of this many sides.
 const STORES: usize = 4;
@@ -138,6 +138,7 @@ pub fn set_kernel_space(space: AddressSpace) {
 }
 
 /// A program to give a post.
+#[derive(Default)]
 pub struct Recruit<'a> {
     pub name: &'static str,
     pub image: &'static [u8],
@@ -145,14 +146,18 @@ pub struct Recruit<'a> {
     pub writs: &'a [Writ],
     /// Whether it may be updated, and so gets two sides.
     pub updatable: bool,
+    /// How much more memory it has in its image than others do, in bytes.
+    pub memory: u64,
 }
 
 /// Give a program a task, its Writs, and the frames to run in. It doesn't
 /// start yet. Returns its slot, or None if something has run out.
 pub fn enlist(recruit: &Recruit, frames: &mut Frames) -> Option<usize> {
+    // The memory, and a page table for each 2 MiB of it.
+    let more = recruit.memory.div_ceil(FRAME) + recruit.memory.div_ceil(512 * FRAME);
     let mut side = |built_in, store| {
         Some(Side {
-            frames: frames.set_aside(SIDE_FRAMES)?,
+            frames: frames.set_aside(SIDE_FRAMES + more)?,
             built_in,
             store,
         })
@@ -209,6 +214,8 @@ pub fn swap(slot: usize, news: u64) -> bool {
         let program = loaded(slot, other.load(kernel))?;
         sched::begin(slot, &program, arg::new(post.role, news, 0)).then(|| {
             core::mem::swap(&mut post.side, other);
+            other.frames.refill();
+            paging::wipe(&mut other.frames);
         })
     })
     .is_some()

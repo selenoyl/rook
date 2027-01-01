@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Network test: Rooks on one network become allies, and update each other.
 
-Usage: net_test.py OLDER NEWER [--text] [--seed NUMBER]
+Usage: net_test.py OLDER NEWER [--text] [--seed NUMBER] [--only PART]...
 
 Boots two kernel images in QEMU, types at both, and reads both screens back.
 `make` builds them first: the NEWER one is the same Rook, as a release that
 is yet to come. The network between them is in this program. It loses frames,
 repeats them and mixes them up, the same way each time for the same seed, and
 it remembers what was said, so that the test can tell when a Rook should have
-kept quiet.
+kept quiet. --only runs just one part of the test.
 
 There are bad allies too. Those are tidings/examples/ally.rs, which talks as
 a Rook does, but offers whatever it is told to.
@@ -27,7 +27,8 @@ import threading
 import time
 from functools import partial
 
-from machine import NEXT, RELEASE, ROOT, TRIAL_TIMEOUT, UPDATES, Bench, answers, last_line, run, shows
+from machine import (LOCK_TIMEOUT, NEXT, PASSWORD, RELEASE, ROOT, TRIAL_TIMEOUT, UPDATES, Bench, answers, last_line,
+                     only_a_prompt, run, shows, wait_until)
 
 ALLY = os.path.join(ROOT, "target/x86_64-unknown-linux-gnu/release/examples/ally")
 # The network cards that a Rook can drive, by QEMU's names. The first is almost the one in Hyper-V.
@@ -294,6 +295,15 @@ def updating(town):
     yield "and they still know each other", old.ask("allies\n", "  tower") and old.ask("update\n", newest) and new.ask(
         "update\n", newest)
 
+    knew = new.holds(b"cottage")
+    new.type("clear\nlock\n")
+    locked = new.wait_below_the_crest("Password") and wait_until(lambda: "gabriel starts over" in new.log())
+    yield "one that is locked says nothing, even to an ally", locked and old.ask("update\n", "the ally doesn't answer")
+    yield "and doesn't remember who that was", knew and not new.holds(b"cottage")
+    new.type(PASSWORD + "\n")
+    yield "until it is open again", new.wait_for(only_a_prompt, LOCK_TIMEOUT) and wait_until(
+        lambda: old.ask("update\n", newest)) and new.ask("allies\n", "  cottage")
+
 
 def bad_allies(town):
     """One changes the release on its way, and one is gone halfway."""
@@ -331,8 +341,10 @@ def main():
     parser.add_argument("newer")
     parser.add_argument("--text", action="store_true")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--only", action="append")
     args = parser.parse_args()
-    passed = run([castling, updating, bad_allies, silent_release], partial(Town, args))
+    parts = [castling, updating, bad_allies, silent_release]
+    passed = run([part for part in parts if part.__name__ in (args.only or [part.__name__])], partial(Town, args))
     if passed is None:
         sys.exit(1)
     print(f"all {passed} network steps passed")

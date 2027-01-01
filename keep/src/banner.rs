@@ -1,5 +1,6 @@
 //! What the Keep itself puts on the screen: the crest, the name and the
 //! motto, either alone as the loading screen, or with the boot report below.
+//! A program can have the art of the loading screen too, and write below it.
 
 #![forbid(unsafe_code)]
 
@@ -36,17 +37,21 @@ struct Layout {
     report: (usize, usize),
     credit: usize,
     loading: usize,
+    /// The first row below the art on the loading screen, after a gap.
+    below: usize,
 }
 
 const GRAPHICS: Layout = Layout {
     report: (24, 23),
     credit: 35,
     loading: 148,
+    below: 30,
 };
 const TEXT: Layout = Layout {
     report: (16, 12),
     credit: 24,
     loading: 5,
+    below: 22,
 };
 
 /// The width of the boot report's labels.
@@ -155,6 +160,15 @@ pub fn draw_loading() {
         draw_art(pen, layout(pen).loading);
         draw_light(pen, 0);
     });
+}
+
+/// Draw the art of the loading screen, with all of its line lit, for a program
+/// that has the screen. Returns the row below it.
+pub fn draw_crest(pen: &mut Pen) -> usize {
+    let Layout { loading, below, .. } = layout(pen);
+    draw_art(pen, loading);
+    draw_light(pen, LIGHT);
+    below
 }
 
 /// Keep the loading screen alive: light runs out along the line under the

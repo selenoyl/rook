@@ -1,8 +1,10 @@
 //! The low-level part of the user programs: the program entry point, the
-//! instruction that calls the Keep, and two small helpers for the test
-//! program. Every unsafe block is listed in UNSAFE.md.
+//! instruction that calls the Keep, memory to lend out, and two small helpers
+//! for the test program. Every unsafe block is listed in UNSAFE.md.
 
 use core::arch::asm;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Define `_start`, where the Keep starts the program, to run `$main`, a
 /// `fn(u64) -> !`.
@@ -39,6 +41,37 @@ pub fn call(number: u64, args: [u64; 6]) -> (u64, u64) {
         );
     }
     (result, second)
+}
+
+/// Memory too large for the stack. It is lent out once, for as long as the
+/// program runs.
+pub struct Room<T> {
+    taken: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: `take` hands out the value's only reference, and only once. With
+// `T: Send` it may be used wherever that happens.
+unsafe impl<T: Send> Sync for Room<T> {}
+
+impl<T> Room<T> {
+    pub const fn new(value: T) -> Room<T> {
+        Room {
+            taken: AtomicBool::new(false),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    /// The memory, or None if somebody has it already.
+    #[expect(clippy::mut_from_ref, reason = "only the first call gets one")]
+    pub fn take(&'static self) -> Option<&'static mut T> {
+        if self.taken.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        // SAFETY: the flag was clear and is set for good now, so there has
+        // never been another reference to the value, and there never will be.
+        Some(unsafe { &mut *self.value.get() })
+    }
 }
 
 /// The privilege level this code runs at: 3 for user mode.

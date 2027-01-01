@@ -11,7 +11,9 @@
 use std::path::{Path, PathBuf};
 
 /// The user programs the Keep embeds.
-const PROGRAMS: [&str; 6] = ["michael", "check", "vault", "gabriel", "raphael", "ward"];
+const PROGRAMS: [&str; 7] = [
+    "michael", "check", "vault", "gabriel", "porter", "raphael", "ward",
+];
 
 fn main() {
     let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") else {
