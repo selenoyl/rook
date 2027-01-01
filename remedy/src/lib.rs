@@ -5,9 +5,11 @@
 //! the machine starts he picks the newest that may run, and when he is asked
 //! to, he gets one that is newer still from an ally (see `update`).
 //!
-//! **Sealed.** Such a release runs only if enough of the Round Table signed
-//! it, for this program and this version of the Keep's calls. What is
-//! compared with the seal is the Keep's own hash of the image it would run.
+//! **Sealed.** Such a release runs only if enough of this machine's Round
+//! Table signed it, for this program and this version of the Keep's calls.
+//! What is compared with the seal is the Keep's own hash of the image it would
+//! run. That happens when it arrives, and only one that is good gets into the
+//! Vault, where nobody but Raphael can put one.
 //!
 //! **Never back.** The ledger holds a counter for each program: the newest
 //! release that has worked here. Nothing older starts again, whoever signed
@@ -37,12 +39,11 @@
 mod package;
 mod update;
 
-pub use package::{Package, Refusal};
+pub use package::{Package, Refusal, Word};
 pub use update::{Allies, Event, Outcome};
 
 use abi::{HASH_LEN, RELEASE, Release, TICKS_PER_SECOND, arg, status};
 use core::fmt::Arguments;
-use seal::RoundTable;
 use vault::client::{Ask, Client};
 use vault::{Area, Name};
 
@@ -113,7 +114,6 @@ impl core::fmt::Display for Origin {
 pub struct Healer<A, K> {
     pub files: Client<A>,
     pub keep: K,
-    pub table: RoundTable,
 }
 
 impl<A: Ask, K: Keep> Healer<A, K> {
@@ -274,7 +274,7 @@ impl<A: Ask, K: Keep> Healer<A, K> {
                     // All of it is here, and it isn't even a header.
                     return Err(Refusal::Foreign);
                 }
-                if let Some(release) = package.take(got, &self.table, &self.keep)? {
+                if let Some(release) = package.take(got, Word::Vault, &self.keep)? {
                     return Ok(release);
                 }
             }

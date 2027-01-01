@@ -42,6 +42,9 @@ LATEST = 0.05
 # Rooks talk to each other on this UDP port: see tidings/src/wire.rs.
 PORT = 7665
 
+# What two Rooks show before they share a Round Table, for people to compare.
+CODE = re.compile(r" +([0-9a-hjkmnp-tv-z]{4} ?){6}")
+
 CASTLING_TIMEOUT = 60
 UPDATE_TIMEOUT = 120
 # For so many seconds after castling, one of the two may ask whether the last
@@ -132,8 +135,9 @@ class Town:
         return bench
 
     def ally(self, package, *how):
-        """Someone who castles at once, and then offers this package."""
-        ally = subprocess.Popen([ALLY, str(self.network.plug_in()), str(self.network.port), package, *how],
+        """Someone who castles at once, goes by the Round Table that sealed the updates, and offers this package."""
+        ports = str(self.network.plug_in()), str(self.network.port)
+        ally = subprocess.Popen([ALLY, *ports, os.path.join(UPDATES, "table"), package, *how],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         self.allies.append(ally)
         return ally
@@ -231,6 +235,38 @@ def befriend(machine, name, ally):
     return same and machine.wait_for(answers(f"{name} is an ally now"))
 
 
+def asks_for_password(lines):
+    return last_line(lines) == "Password:"
+
+
+def table_code(machine):
+    """Wait for a machine to show the code of a Round Table, and return it."""
+    shown = lambda lines: last_line(lines) in ("Password:", "rook>") and any(map(CODE.fullmatch, lines))
+    if machine.wait_for(shown, CASTLING_TIMEOUT):
+        return next(line.strip() for line in machine.screen() if CODE.fullmatch(line))
+    return None
+
+
+def found_a_table(older, newer):
+    """Have both machines share a Round Table. Returns whether both showed the same code, and then had it."""
+    older.type("clear\ntable tower\n")
+    waits = older.wait_for(shows("Now type 'table' and this Rook's name on tower"))
+    newer.type("clear\ntable cottage\n")
+    codes = [table_code(older), table_code(newer)]
+    for m in (older, newer):
+        m.type(PASSWORD + "\n")
+    return waits and codes[0] is not None and codes[0] == codes[1] and all(
+        m.wait_for(answers("share a Round Table now"), LOCK_TIMEOUT) for m in (older, newer))
+
+
+def with_password(machine, command, want):
+    """Give a command that takes the password. Returns whether this came back."""
+    machine.type(f"clear\n{command}\n")
+    asked = machine.wait_for(asks_for_password, CASTLING_TIMEOUT)
+    machine.type(PASSWORD + "\n")
+    return asked and machine.wait_for(answers(want), LOCK_TIMEOUT)
+
+
 # The parts of the test. Each yields its steps: a name, and whether it worked.
 
 
@@ -261,7 +297,7 @@ def castling(town):
         answers("cottage is an ally now"))
     yield "and still say nothing to strangers", network.stays_quiet(after=strange)
     yield "one that was forgotten gets no answer any more", old.ask(
-        "forget tower\n", "tower is no ally any more") and new.ask("update\n", "the ally doesn't answer")
+        "forget tower\n", "tower is no ally any more") and new.ask("table cottage\n", "the ally doesn't answer")
     yield "and is off the list", old.ask("allies\n", "no allies yet")
 
 
@@ -272,6 +308,16 @@ def updating(town):
     yield "two more become allies", old_up and new_up and castle(old, new, "y") and old.wait_for(
         answers("tower is an ally now")) and new.wait_for(answers("cottage is an ally now"))
     castled = [uptime(m) for m in (old, new)]
+    yield "but without a Round Table, there is nobody to approve an update", old.ask(
+        "update\n", "there is no Round Table here yet")
+    yield "they show the same code for one to share, and with the password they have it", found_a_table(old, new)
+    yield "each of them has a seat there", all(m.ask("table\n", "2 seats, and one of them is this Rook's.") and m.ask(
+        f"table {ally}\n", f"This Rook and {ally} go by the same Round Table already.")
+        for m, ally in ((old, "tower"), (new, "cottage")))
+    yield "nothing is approved yet, so there is nothing to get", old.ask(
+        "update\n", f"Nobody has a newer one than release {RELEASE}")
+    yield "on both, somebody approves the release that is there", all(
+        with_password(m, "seal", "the release is sealed") for m in (old, new))
     newest = f"Nobody has a newer one than release {NEXT}"
     yield "the newer one has nobody to update from", new.ask("update\n", newest) and any(
         line.split() == ["cottage", "has", RELEASE] for line in new.screen())
@@ -304,6 +350,17 @@ def updating(town):
     yield "until it is open again", new.wait_for(only_a_prompt, LOCK_TIMEOUT) and wait_until(
         lambda: old.ask("update\n", newest)) and new.ask("allies\n", "  cottage")
 
+    yield "one can leave the Round Table", with_password(old, "leave", "this Rook has no Round Table any more")
+    old, up = place.boot()
+    yield "and what it got there still works", up and old.ask("about\n", f"Rook {NEXT}")
+    old.type("clear\ntable tower\n")
+    new.type("clear\ntable cottage\n")
+    codes = [table_code(old), table_code(new)]
+    old.type(PASSWORD + "\n")
+    yield "it can come back, without a seat, if both show the same code", codes[0] is not None and codes[0] == codes[
+        1] and old.wait_for(answers("this Rook goes by the Round Table of tower now"), LOCK_TIMEOUT) and old.ask(
+        "table\n", "2 seats, and none of them is this Rook's.")
+
 
 def bad_allies(town):
     """One changes the release on its way, and one is gone halfway."""
@@ -317,6 +374,9 @@ def bad_allies(town):
     allies = [("forger", [forged]), ("leaver", [good, "leaves"]), ("friend", [good])]
     yield "three others become allies", up and all(befriend(m, name, town.ally(*how)) for name, how in allies)
     os.remove(forged)
+    yield "and this Rook goes by the Round Table they have", with_password(
+        m, "table friend", "this Rook goes by the Round Table of friend now") and m.ask(
+        "table\n", "3 seats, and none of them is this Rook's. It takes 2 to approve an update.")
     m.type("clear\nupdate\n")
     yield "one that changed the release is refused", m.wait_for(shows("What forger sent was refused: "), UPDATE_TIMEOUT)
     yield "one that is gone halfway is missed", m.wait_for(shows("leaver doesn't answer any more"), UPDATE_TIMEOUT)
@@ -328,7 +388,9 @@ def silent_release(town):
     """A release that the Round Table sealed, and that doesn't work."""
     town.network.bad = False
     m, up = town.rook(town.args.older, NE2000).boot()
-    yield "one more becomes an ally", up and befriend(m, "friend", town.ally(os.path.join(UPDATES, "silent")))
+    yield "one more becomes an ally, and shares its Round Table", up and befriend(
+        m, "friend", town.ally(os.path.join(UPDATES, "silent"))) and with_password(
+        m, "table friend", "this Rook goes by the Round Table of friend now")
     m.type("clear\nupdate\n")
     yield "a release that never checks in makes way for the old one", m.wait_for(
         answers(f"Raphael went back to release {RELEASE}."), UPDATE_TIMEOUT + TRIAL_TIMEOUT)

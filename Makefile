@@ -22,7 +22,6 @@ QEMU     := qemu-system-x86_64 -cpu max -m 128M -no-reboot
 DRIVE    := -drive file=$(DISK),format=raw,if=ide
 NET      := -netdev user,id=n0 -device ne2k_isa,netdev=n0
 
-RELEASE  := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
 # What the tests update to: a release that is yet to come.
 NEXT     := 99.0.0
 NEXT_DIR := target/next/x86_64-unknown-none/release
@@ -40,11 +39,9 @@ TOGETHER := $(MAKE) --no-print-directory --output-sync=target
 
 all: build
 
-# The user programs are built first: the Keep embeds their ELF images. The
-# shell's is sealed like an update, so that other machines can have it.
+# The user programs are built first: the Keep embeds their ELF images.
 user:
 	+cargo build --release -p user
-	+$(SEAL) shell $(RELEASE) $(USER_DIR)/shell $(USER_DIR)/shell.package
 
 # The boot image is a flat binary of the ELF file, starting at 1 MiB; its
 # Multiboot header says where everything goes. The ELF file keeps the
@@ -68,15 +65,17 @@ $(TEST_DISK): FORCE
 	mkdir -p build
 	+$(MKVAULT) --quick $(TEST_DISK) "$(PASSWORD)"
 
-# What the tests update to, sealed by the development Round Table: the shell
-# as a later release, a program that starts and then does nothing, and a boot
-# image of that later release.
+# What the tests update to: the shell as a later release, a program that starts
+# and then does nothing, and a boot image of that later release. A Round Table
+# to practice with has sealed the first two. It comes as a file as well: once
+# where it takes two seats to approve, and once where it takes one.
 updates: user
 	mkdir -p $(UPDATES)
+	+$(SEAL) --table 2 $(UPDATES)/table
+	+$(SEAL) --table 1 $(UPDATES)/quick-table
 	+$(SEAL) shell $(NEXT) $(USER_DIR)/ward $(UPDATES)/silent
 	+$(NEXT_CARGO) build --release -p user
-	+$(SEAL) shell $(NEXT) $(NEXT_DIR)/shell $(NEXT_DIR)/shell.package
-	cp $(NEXT_DIR)/shell.package $(UPDATES)/shell
+	+$(SEAL) shell $(NEXT) $(NEXT_DIR)/shell $(UPDATES)/shell
 	+$(NEXT_CARGO) build --release -p keep
 	objcopy -O binary $(NEXT_DIR)/keep $(UPDATES)/keep.bin
 
@@ -85,7 +84,7 @@ run: build $(DISK)
 
 # Two Rooks on a network of their own, each with a new disk, and each with
 # another kind of network card. The tower is a later release, so once they are
-# allies, the cottage can update from it.
+# allies and share a Round Table, it can seal that for the cottage.
 PAIR = $(QEMU) -name $(1) -append shell -serial file:build/$(1).log \
 	-drive file=build/$(1).img,format=raw,if=ide \
 	-netdev socket,id=n0,localaddr=127.0.0.1:$(2),udp=127.0.0.1:$(3) \
@@ -111,7 +110,7 @@ example-lints:
 	+cargo clippy --release -p seal -p tidings -p vault --examples --target $(HOST) -- -D warnings
 
 host-test:
-	+cargo test -p abi -p courier -p crypto -p drawbridge -p gatehouse -p net -p remedy -p seal -p signet -p tidings -p vault --target $(HOST)
+	+cargo test -p abi -p chancery -p courier -p crypto -p drawbridge -p gatehouse -p net -p remedy -p seal -p signet -p tidings -p vault --target $(HOST)
 
 review:
 	python3 tools/check.py

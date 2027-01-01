@@ -76,10 +76,21 @@ pub enum Area {
     Ledger = 3,
     /// Gabriel's keys: who this machine is, and which others it knows.
     Keys = 4,
+    /// The Round Table, and what this machine has sealed for it.
+    Table = 5,
+    /// The secret of this machine's seat there.
+    Seat = 6,
 }
 
 impl Area {
-    pub const ALL: [Area; 4] = [Area::Home, Area::Releases, Area::Ledger, Area::Keys];
+    pub const ALL: [Area; 6] = [
+        Area::Home,
+        Area::Releases,
+        Area::Ledger,
+        Area::Keys,
+        Area::Table,
+        Area::Seat,
+    ];
 
     pub(crate) fn from_byte(byte: u8) -> Option<Area> {
         Area::ALL.into_iter().find(|&area| area as u8 == byte)
@@ -91,6 +102,8 @@ impl Area {
             Area::Releases => "releases",
             Area::Ledger => "ledger",
             Area::Keys => "keys",
+            Area::Table => "table",
+            Area::Seat => "seat",
         }
     }
 }

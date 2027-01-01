@@ -4,9 +4,10 @@
 //!
 //! How he decides is in the `remedy` crate. What it rests on: the Keep
 //! measures the same bytes it would run, so the code whose seal he checked is
-//! the code that runs. He holds only the Table's public keys, so he can
-//! recognize a seal but never make one. The Keep takes his word for it: he
-//! alone holds an Update Writ, and the Keep itself doesn't check seals.
+//! the code that runs. He may read which Round Table this machine goes by, but
+//! not the secret of its seat, so he can recognize a seal and never make one.
+//! The Keep takes his word for it: he alone holds an Update Writ, and the Keep
+//! itself doesn't check seals.
 //!
 //! The Keep seeds his capability table at boot:
 //!   handle 0  ask the Vault
@@ -25,7 +26,6 @@ use user::abi::console::{DARK_GRAY, LIGHT_GRAY, LIGHT_RED};
 use user::abi::{HASH_LEN, RELEASE, Release};
 use user::console::Console;
 use user::files::{Files, Name, ThroughWrit};
-use user::round_table::round_table;
 use user::{FOREVER, TICKS_PER_SECOND, allies, files};
 
 const VAULT: Files = files::through(0);
@@ -40,14 +40,9 @@ const ALLIES: allies::Allies = allies::through(4);
 user::program!(main);
 
 fn main(_: u64) -> ! {
-    let Some(table) = round_table() else {
-        let _ = user::log("the Round Table is malformed");
-        user::exit(1)
-    };
     let healer = Healer {
         files: VAULT,
         keep: Hands,
-        table,
     };
     if let Err(Barred { oldest }) = healer.raise(SHELL) {
         user::logln!("shell: {RELEASE} is too old to start, as {oldest} has run here");
@@ -102,10 +97,16 @@ fn update(healer: &Healer<ThroughWrit, Hands>) {
     match outcome {
         // The shell says it itself.
         Ok(Outcome::Updated(_) | Outcome::WentBack) => {}
-        Ok(Outcome::UpToDate(release)) => say(
-            LIGHT_GRAY,
-            format_args!("Nobody has a newer one than release {release}, which runs here."),
-        ),
+        Ok(Outcome::UpToDate(release)) => {
+            say(
+                LIGHT_GRAY,
+                format_args!("Nobody has a newer one than release {release}, which runs here."),
+            );
+            SCREEN.colored(
+                DARK_GRAY,
+                "On a newer Rook, 'seal' approves its release for the others.\n",
+            );
+        }
         Ok(Outcome::NoneArrived) => say(
             LIGHT_GRAY,
             format_args!("There was no newer one to be had. Nothing has changed."),
@@ -115,6 +116,13 @@ fn update(healer: &Healer<ThroughWrit, Hands>) {
                 DARK_GRAY,
                 "there are no allies to ask; 'castle NAME' makes one\n",
             );
+        }
+        Ok(Outcome::NoTable(None)) => SCREEN.colored(
+            DARK_GRAY,
+            "there is no Round Table here yet; 'table NAME' shares one with an ally\n",
+        ),
+        Ok(Outcome::NoTable(Some(why))) => {
+            say(LIGHT_RED, format_args!("no Round Table to go by: {why}"))
         }
         Err(why) => say(LIGHT_RED, format_args!("{why}")),
     }

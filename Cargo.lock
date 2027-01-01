@@ -4,11 +4,23 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.12.0"
+version = "0.13.0"
+
+[[package]]
+name = "chancery"
+version = "0.13.0"
+dependencies = [
+ "abi",
+ "crypto",
+ "gatehouse",
+ "seal",
+ "tidings",
+ "vault",
+]
 
 [[package]]
 name = "courier"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "crypto",
  "gatehouse",
@@ -16,22 +28,22 @@ dependencies = [
 
 [[package]]
 name = "crypto"
-version = "0.12.0"
+version = "0.13.0"
 
 [[package]]
 name = "drawbridge"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "crypto",
 ]
 
 [[package]]
 name = "gatehouse"
-version = "0.12.0"
+version = "0.13.0"
 
 [[package]]
 name = "keep"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "abi",
  "crypto",
@@ -39,14 +51,14 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "gatehouse",
 ]
 
 [[package]]
 name = "remedy"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "abi",
  "seal",
@@ -56,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "seal"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "abi",
  "crypto",
@@ -64,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "signet"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "crypto",
  "drawbridge",
@@ -72,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "tidings"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "abi",
  "courier",
@@ -86,9 +98,10 @@ dependencies = [
 
 [[package]]
 name = "user"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "abi",
+ "chancery",
  "crypto",
  "drawbridge",
  "remedy",
@@ -99,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "vault"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "abi",
  "crypto",

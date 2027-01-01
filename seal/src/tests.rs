@@ -372,6 +372,103 @@ fn malformed_tables_are_refused() {
 }
 
 #[test]
+fn a_seat_has_only_one_place_at_a_table() {
+    let [a, b, _] = &fixture().seats;
+    let (a, b) = (a.public(), b.public());
+    // With one key in common, one signature might count twice.
+    let half = Seat {
+        ed_public: a.ed_public,
+        ..b
+    };
+    let other_half = Seat {
+        slhdsa_public: a.slhdsa_public,
+        ..b
+    };
+    assert!(RoundTable::new(1, 1, &[a, b]).is_some());
+    for seats in [[a, a], [a, half], [a, other_half], [half, b]] {
+        assert!(RoundTable::new(1, 1, &seats).is_none());
+        assert!(RoundTable::new(1, 1, &[seats[1], seats[0]]).is_none());
+    }
+    assert!(RoundTable::of_two(a, a).is_none());
+}
+
+#[test]
+fn two_machines_make_the_same_table() {
+    let [a, b, _] = &fixture().seats;
+    let one = RoundTable::of_two(a.public(), b.public()).unwrap();
+    let other = RoundTable::of_two(b.public(), a.public()).unwrap();
+    assert!(one == other);
+    assert_eq!(table_hash(&one), table_hash(&other));
+    assert_eq!(
+        (one.version(), one.threshold(), one.seats().len()),
+        (1, 1, 2)
+    );
+}
+
+#[test]
+fn a_table_survives_the_trip_as_bytes() {
+    let mut room = [0xee; MAX_TABLE];
+    let f = fixture();
+    let eight: Vec<_> = (0..MAX_SEATS as u8)
+        .map(|n| SeatKeys::from_secret(&[0x40 + n; 32]).public())
+        .collect();
+    let full = RoundTable::new(u64::MAX, 7, &eight).unwrap();
+    for table in [&f.table, &full] {
+        let length = table.write(&mut room).unwrap();
+        let bytes = &room[..length];
+        assert!(RoundTable::read(bytes).unwrap() == *table);
+        // Nothing shorter or longer is one, and every byte of it counts.
+        for end in 0..length {
+            assert!(RoundTable::read(&bytes[..end]).is_none());
+            assert!(table.write(&mut vec![0; end]).is_none());
+        }
+        assert!(RoundTable::read(&[bytes, &[0]].concat()).is_none());
+        for at in 0..length {
+            let mut changed = bytes.to_vec();
+            changed[at] ^= 1;
+            let other = RoundTable::read(&changed);
+            assert!(other.is_none_or(|t| table_hash(&t) != table_hash(table)));
+        }
+    }
+    assert_eq!(full.write(&mut room), Some(MAX_TABLE));
+}
+
+#[test]
+fn a_malformed_table_is_not_read() {
+    let mut room = [0; MAX_TABLE];
+    let length = fixture().table.write(&mut room).unwrap();
+    let (threshold, count) = (16, 17);
+    for (at, value) in [(threshold, 0), (threshold, 3), (count, 0), (count, 255)] {
+        let mut changed = room[..length].to_vec();
+        changed[at] = value;
+        assert!(RoundTable::read(&changed).is_none());
+    }
+    // A seat that is there twice.
+    let (first, second) = (18, 18 + SEAT_LEN);
+    let mut changed = room[..length].to_vec();
+    changed.copy_within(first..second, second);
+    assert!(RoundTable::read(&changed).is_none());
+}
+
+#[test]
+fn a_fingerprint_is_short_enough_to_compare() {
+    let hash = core::array::from_fn(|i| i as u8 * 8 + 1);
+    let shown = Fingerprint(hash).to_string();
+    assert_eq!(shown, "19hs 19hs 19hs 19hs 19hs 19hs");
+    // What it shows is the first 24 bytes, and five bits of each.
+    let differs = |at: usize, bits: u8| {
+        let mut other = hash;
+        other[at] ^= bits;
+        Fingerprint(other).to_string() != shown
+    };
+    for at in 0..24 {
+        assert!((0..5).all(|bit| differs(at, 1 << bit)));
+        assert!(!differs(at, 0b1110_0000));
+    }
+    assert!(!differs(24, 1));
+}
+
+#[test]
 fn an_approval_is_for_one_program_and_one_interface() {
     let f = fixture();
     let approvals = [

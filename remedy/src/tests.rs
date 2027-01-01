@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::fmt::Arguments;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use tidings::Trouble;
 use tidings::trade::Offer;
+use tidings::{Trouble, table};
 use vault::client::Client;
 use vault::testing::{Asking, Disk, PASSWORD};
 use vault::{Area, Name};
@@ -66,7 +66,6 @@ struct Machine {
     log: Vec<String>,
     /// When someone types the Vault's password, and through whom.
     opens: Option<(u64, Client<Asking>)>,
-    table: &'static RoundTable,
 }
 
 #[derive(Clone)]
@@ -82,7 +81,6 @@ impl Pretend {
             started: Vec::new(),
             log: Vec::new(),
             opens: None,
-            table: &table().table,
         })))
     }
 
@@ -171,30 +169,26 @@ impl Keep for Pretend {
     }
 }
 
-struct Table {
-    seats: [SeatKeys; 3],
-    /// It takes two of them.
-    table: RoundTable,
-    /// It takes one. That is for the tests that start a machine hundreds of
-    /// times, as to check an approval takes longer than all the rest.
-    quick: RoundTable,
+/// The seats of the Round Table.
+fn seats() -> &'static [SeatKeys; 3] {
+    static SEATS: OnceLock<[SeatKeys; 3]> = OnceLock::new();
+    SEATS.get_or_init(|| [1, 2, 3].map(|n| SeatKeys::from_secret(&[n; 32])))
 }
 
-fn table() -> &'static Table {
-    static TABLE: OnceLock<Table> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let seats = [1, 2, 3].map(|n| SeatKeys::from_secret(&[n; 32]));
-        let of = |needed| {
-            let seats = seats.each_ref().map(SeatKeys::public);
-            RoundTable::new(1, needed, &seats).unwrap()
-        };
-        let (table, quick) = (of(2), of(1));
-        Table {
-            seats,
-            table,
-            quick,
-        }
-    })
+/// A machine with this disk goes by a Round Table where it takes this many of
+/// the three.
+fn seat_around(disk: &Disk, needed: u8) {
+    let seats = seats().each_ref().map(SeatKeys::public);
+    let table = RoundTable::new(1, needed, &seats).unwrap();
+    let chancellor = Asking::on(Some(disk), badge::CHANCELLOR);
+    table::save(&chancellor, Some(&table)).unwrap();
+}
+
+/// A disk with a Round Table where it takes two.
+fn disk_with_table() -> Disk {
+    let disk = Disk::formatted();
+    seat_around(&disk, 2);
+    disk
 }
 
 fn sealed_by(signing: &[usize], what: Kind, release: Release, image: &[u8]) -> Vec<u8> {
@@ -205,7 +199,7 @@ fn sealed_by(signing: &[usize], what: Kind, release: Release, image: &[u8]) -> V
         table_version: 1,
         expiry: u64::MAX,
     };
-    let seats = &table().seats;
+    let seats = seats();
     let signatures: Vec<_> = signing
         .iter()
         .map(|&seat| (seat, seats[seat % 3].approve(&manifest)))
@@ -257,14 +251,6 @@ fn boot_with(disk: Option<&Disk>, built_in: &[u8]) -> Boot {
     boot_of(Pretend::new(built_in), disk)
 }
 
-/// A boot of the machine with this release built in, where one approval is
-/// enough.
-fn quick_boot(disk: &Disk) -> Boot {
-    let machine = Pretend::new(&working(RELEASE));
-    machine.0.borrow_mut().table = &table().quick;
-    boot_of(machine, Some(disk))
-}
-
 fn boot_of(machine: Pretend, disk: Option<&Disk>) -> Boot {
     let raised = healer(disk, &machine).raise(SHELL);
     let took = machine.now() - 100;
@@ -279,7 +265,6 @@ fn healer(disk: Option<&Disk>, machine: &Pretend) -> Healer<Asking, Pretend> {
     Healer {
         files: Asking::on(disk, badge::RAPHAEL),
         keep: machine.clone(),
-        table: machine.0.borrow().table.clone(),
     }
 }
 
@@ -321,11 +306,9 @@ fn while_the_vault_is_locked_nothing_starts() {
     let machine = Pretend::new(&working(RELEASE));
     let files = Asking::locked(Some(&disk), badge::RAPHAEL);
     machine.0.borrow_mut().opens = Some((9000, files.0.instead(badge::PORTER)));
-    let table = table().table.clone();
     let healer = Healer {
         files,
         keep: machine.clone(),
-        table,
     };
     assert_eq!(healer.raise(SHELL), Ok(()));
     // The one that came with the boot image was at hand all that time.
@@ -407,7 +390,7 @@ fn nothing_older_than_the_counter_starts() {
     assert_eq!(alone.raised, Err(Barred { oldest: NEWEST }));
     assert_eq!(alone.started(), []);
 
-    // Not even if the Round Table sealed it.
+    // Not from the Vault either.
     disk.plant(Area::Releases, "shell", &sealed(NEWER, &working(NEWER)));
     let sealed_but_old = boot(&disk);
     assert_eq!(sealed_but_old.raised, Err(Barred { oldest: NEWEST }));
@@ -431,8 +414,8 @@ fn with_nothing_to_go_back_to_a_release_stays() {
     assert!(disk.file(Area::Releases, "shell").is_some());
 }
 
-#[test]
-fn what_the_round_table_did_not_seal_never_runs() {
+/// What no machine runs, whoever says that it is good.
+fn no_good() -> Vec<(&'static str, Vec<u8>)> {
     let image = working(NEWER);
     let good = sealed(NEWER, &image);
     let other_program = Kind::image("gabriel", INTERFACE).unwrap();
@@ -440,11 +423,7 @@ fn what_the_round_table_did_not_seal_never_runs() {
     let mut other_image = good.clone();
     *other_image.last_mut().unwrap() ^= 1;
     let too_large = vec![b'x'; abi::MAX_IMAGE as usize + 1];
-    let refused = [
-        ("nobody", sealed_by(&[], shell(), NEWER, &image)),
-        ("one seat", sealed_by(&[1], shell(), NEWER, &image)),
-        ("one seat twice", sealed_by(&[1, 1], shell(), NEWER, &image)),
-        ("a strange seat", sealed_by(&[1, 3], shell(), NEWER, &image)),
+    vec![
         (
             "another program",
             sealed_by(&[0, 1], other_program, NEWER, &image),
@@ -462,34 +441,18 @@ fn what_the_round_table_did_not_seal_never_runs() {
         ("too large", sealed(NEWER, &too_large)),
         ("empty", vec![]),
         ("something else", vec![0x5a; 100_000]),
-    ];
-    for (what, package) in refused {
+    ]
+}
+
+#[test]
+fn what_makes_no_sense_in_the_vault_does_not_run() {
+    for (what, package) in no_good() {
         let disk = Disk::formatted();
         disk.plant(Area::Releases, "shell", &package);
         let boot = boot(&disk);
         assert!(boot.logged("REFUSED"), "{what}");
         assert_eq!(boot.started(), [(working(RELEASE), 0)], "{what}");
         assert_eq!(counter(&disk), Some(RELEASE), "{what}");
-    }
-}
-
-#[test]
-fn no_changed_byte_gets_past_the_seal() {
-    let image = working(NEWER);
-    let good = sealed(NEWER, &image);
-    // Everywhere in the header and the image, and here and there in between.
-    let header = seal::package::HEADER_LEN;
-    let places = (0..header)
-        .chain((header..good.len()).step_by(997))
-        .chain(good.len() - image.len()..good.len());
-    for at in places {
-        let mut changed = good.clone();
-        changed[at] ^= 0x10;
-        let disk = Disk::formatted();
-        disk.plant(Area::Releases, "shell", &changed);
-        let boot = boot(&disk);
-        assert!(boot.logged("REFUSED"), "byte {at}");
-        assert_eq!(boot.started(), [(working(RELEASE), 0)], "byte {at}");
     }
 }
 
@@ -563,13 +526,13 @@ fn cut_the_power(package: &[u8], known: Option<Release>, best: Release) {
     for cut in 0.. {
         let disk = origin.copy();
         disk.cut_after(cut);
-        let _ = quick_boot(&disk);
+        let _ = boot(&disk);
         let was_cut = disk.is_cut();
         disk.cut_after(usize::MAX);
         let between = counter(&disk);
         assert!(between >= known, "the counter went back");
 
-        let after = quick_boot(&disk);
+        let after = boot(&disk);
         assert_eq!(after.raised, Ok(()));
         assert_eq!(after.runs(), Some(working(best)));
         assert_eq!(counter(&disk), Some(best));
@@ -718,7 +681,7 @@ fn a_newer_release_comes_from_an_ally_and_stays() {
         let mut image = working(NEWER);
         image.splice(image.len() - 1.., vec![b'0'; length]);
         image.push(b'5');
-        let disk = Disk::formatted();
+        let disk = disk_with_table();
         let first = boot(&disk);
         let friends = vec![honest("tower", NEWER, &image)];
         let update = update(Some(&disk), &first.machine, friends);
@@ -730,16 +693,21 @@ fn a_newer_release_comes_from_an_ally_and_stays() {
         assert_eq!(counter(&disk), Some(NEWER));
         let package = disk.file(Area::Releases, "shell");
         assert!(package == Some(sealed(NEWER, &image)), "as it was sent");
-        // And it starts right away the next time.
-        let second = boot(&disk);
-        assert_eq!(second.started(), [(image, 0)]);
-        assert_eq!(second.took, 0);
+        // And it starts right away the next time, whether or not the machine
+        // still goes by the same Round Table.
+        for _ in 0..2 {
+            let second = boot(&disk);
+            assert_eq!(second.started(), [(image.clone(), 0)]);
+            assert_eq!(second.took, 0);
+            let chancellor = Asking::on(Some(&disk), badge::CHANCELLOR);
+            table::save(&chancellor, None).unwrap();
+        }
     }
 }
 
 #[test]
 fn without_allies_or_a_newer_release_nothing_changes() {
-    let disk = Disk::formatted();
+    let disk = disk_with_table();
     let first = boot(&disk);
     let before = disk.blocks().clone();
     let silent = |name| {
@@ -801,7 +769,7 @@ fn the_newest_goes_first_and_then_the_next_best() {
         honest("tower", NEWEST, &working(NEWEST)),
         changed,
     ];
-    let disk = Disk::formatted();
+    let disk = disk_with_table();
     let first = boot(&disk);
     let update = update(Some(&disk), &first.machine, friends);
     assert_eq!(update.outcome, Ok(Outcome::Updated(NEWEST)));
@@ -821,7 +789,7 @@ fn a_release_from_an_ally_that_does_not_work_leaves_no_trace() {
         // It isn't the release it was sealed as.
         (working(NEWEST), 5),
     ] {
-        let disk = Disk::formatted();
+        let disk = disk_with_table();
         disk.plant(Area::Releases, "shell", &sealed(NEWER, &working(NEWER)));
         let first = boot(&disk);
         let before = Release(NEWEST.0 + 1);
@@ -842,7 +810,7 @@ fn a_release_from_an_ally_that_does_not_work_leaves_no_trace() {
 
 #[test]
 fn an_image_the_keep_will_not_take_changes_nothing() {
-    let disk = Disk::formatted();
+    let disk = disk_with_table();
     let first = boot(&disk);
     let friends = vec![
         honest("liar", NEWEST, b"won't load"),
@@ -858,24 +826,16 @@ fn an_image_the_keep_will_not_take_changes_nothing() {
 fn whatever_an_ally_sends_only_what_is_sealed_runs() {
     let image = working(NEWER);
     let good = sealed(NEWER, &image);
-    let mut other_image = good.clone();
-    *other_image.last_mut().unwrap() ^= 1;
-    let other_program = Kind::image("gabriel", INTERFACE).unwrap();
-    let sent = [
+    let mut sent = no_good();
+    sent.extend([
+        ("nobody", sealed_by(&[], shell(), NEWER, &image)),
         ("one seat", sealed_by(&[1], shell(), NEWER, &image)),
-        (
-            "another program",
-            sealed_by(&[0, 1], other_program, NEWER, &image),
-        ),
-        ("another image", other_image),
+        ("one seat twice", sealed_by(&[1, 1], shell(), NEWER, &image)),
+        ("a strange seat", sealed_by(&[1, 3], shell(), NEWER, &image)),
         // A release that is as good as it says, but not newer.
         ("an old one", sealed(OLDER, &working(OLDER))),
-        ("cut short", good[..good.len() - 1].to_vec()),
-        ("something after it", [&good[..], b"!"].concat()),
-        ("nothing", vec![]),
-        ("something else", vec![0x5a; 100_000]),
-    ];
-    let disk = Disk::formatted();
+    ]);
+    let disk = disk_with_table();
     let first = boot(&disk);
     for (what, package) in sent {
         let friends = vec![friend("liar", NEWEST, package)];
@@ -907,6 +867,60 @@ fn whatever_an_ally_sends_only_what_is_sealed_runs() {
 }
 
 #[test]
+fn no_changed_byte_gets_past_the_seal() {
+    let image = working(NEWER);
+    let good = sealed(NEWER, &image);
+    // Everywhere in the header and the image, and here and there in between.
+    let header = seal::package::HEADER_LEN;
+    let places = (0..header)
+        .chain((header..good.len()).step_by(997))
+        .chain(good.len() - image.len()..good.len());
+    let disk = disk_with_table();
+    let first = boot(&disk);
+    for at in places {
+        let mut changed = good.clone();
+        changed[at] ^= 0x10;
+        let friends = vec![friend("liar", NEWER, changed)];
+        let update = update(Some(&disk), &first.machine, friends);
+        assert_eq!(update.outcome, Ok(Outcome::NoneArrived), "byte {at}");
+        assert!(update.told("Refused"), "byte {at}");
+    }
+    assert_eq!(first.started().len(), 1);
+}
+
+#[test]
+fn without_a_round_table_nothing_from_an_ally_will_do() {
+    let (formatted, blank) = (Disk::formatted(), Disk::blank());
+    let broken = Disk::formatted();
+    broken.plant(Area::Table, "table", b"something else");
+    for (disk, why) in [
+        (Some(&formatted), None),
+        (Some(&broken), Some(vault::Error::Damaged)),
+        (Some(&blank), Some(vault::Error::Blank)),
+        (None, Some(vault::Error::NoDisk)),
+    ] {
+        let first = boot_with(disk, &working(RELEASE));
+        let friends = vec![honest("tower", NEWER, &working(NEWER))];
+        let update = update(disk, &first.machine, friends);
+        assert_eq!(update.outcome, Ok(Outcome::NoTable(why)));
+        assert_eq!(first.started().len(), 1);
+    }
+
+    // And neither will what another Round Table sealed.
+    let disk = Disk::formatted();
+    let strangers = [4, 5].map(|n| SeatKeys::from_secret(&[n; 32]).public());
+    let table = RoundTable::new(1, 1, &strangers).unwrap();
+    let chancellor = Asking::on(Some(&disk), badge::CHANCELLOR);
+    table::save(&chancellor, Some(&table)).unwrap();
+    let first = boot(&disk);
+    let package = sealed_by(&[0, 1], shell(), NEWER, &working(NEWER));
+    let friends = vec![friend("tower", NEWER, package)];
+    let update = update(Some(&disk), &first.machine, friends);
+    assert_eq!(update.outcome, Ok(Outcome::NoneArrived));
+    assert!(update.told("NotEnoughSeats"));
+}
+
+#[test]
 fn an_ally_may_be_gone_for_a_while_but_not_forever() {
     // Gone between these times, or taking this long for each part.
     for (gone, pace, works) in [
@@ -915,7 +929,7 @@ fn an_ally_may_be_gone_for_a_while_but_not_forever() {
         (0..0, 500, true),
         (0..0, 2_900, false),
     ] {
-        let disk = Disk::formatted();
+        let disk = disk_with_table();
         let first = boot(&disk);
         let mut image = working(NEWER);
         image.splice(image.len() - 1.., vec![b'0'; 150_000]);
@@ -951,7 +965,7 @@ fn an_ally_may_be_gone_for_a_while_but_not_forever() {
 
 #[test]
 fn allies_that_waste_time_do_not_take_all_of_it() {
-    let disk = Disk::formatted();
+    let disk = disk_with_table();
     let first = boot(&disk);
     let slow = || {
         let package = sealed(NEWEST, &[b'x'; 400_000]);
@@ -981,26 +995,23 @@ fn allies_that_waste_time_do_not_take_all_of_it() {
 
 #[test]
 fn without_room_in_the_vault_an_update_lasts_until_the_restart() {
-    let full = Disk::formatted();
-    full.plant(Area::Home, "big", &vec![1; 900_000]);
-    for disk in [None, Some(&full), Some(&Disk::blank())] {
-        let first = boot_with(disk, &working(RELEASE));
-        let friends = || {
-            let mut image = working(NEWER);
-            image.splice(image.len() - 1.., vec![b'0'; 200_000]);
-            image.push(b'5');
-            vec![honest("tower", NEWER, &image)]
-        };
-        let one = update(disk, &first.machine, friends());
-        assert_eq!(one.outcome, Ok(Outcome::Updated(NEWER)));
-        assert!(one.told("Fleeting"));
-        // The counter says nothing of it, as then nothing could start.
-        let again = boot_with(disk, &working(RELEASE));
-        assert_eq!(again.started(), [(working(RELEASE), 0)]);
-        // Until then, it is what runs.
-        let two = update(disk, &first.machine, friends());
-        assert_eq!(two.outcome, Ok(Outcome::UpToDate(NEWER)));
-    }
+    let disk = disk_with_table();
+    disk.plant(Area::Home, "big", &vec![1; 900_000]);
+    let first = boot(&disk);
+    let friends = || {
+        let mut image = working(NEWER);
+        image.splice(image.len() - 1.., vec![b'0'; 200_000]);
+        image.push(b'5');
+        vec![honest("tower", NEWER, &image)]
+    };
+    let one = update(Some(&disk), &first.machine, friends());
+    assert_eq!(one.outcome, Ok(Outcome::Updated(NEWER)));
+    assert!(one.told("Fleeting"));
+    // The counter says nothing of it, as then nothing could start.
+    assert_eq!(boot(&disk).started(), [(working(RELEASE), 0)]);
+    // Until then, it is what runs.
+    let two = update(Some(&disk), &first.machine, friends());
+    assert_eq!(two.outcome, Ok(Outcome::UpToDate(NEWER)));
 }
 
 #[test]
@@ -1027,7 +1038,7 @@ fn an_ally_cannot_bring_back_what_the_ledger_bars() {
     // The Vault wasn't there when the machine started, so an old one runs.
     let first = boot_with(None, &working(OLDER));
     first.machine.0.borrow_mut().now += 10;
-    let disk = Disk::formatted();
+    let disk = disk_with_table();
     disk.plant(Area::Ledger, "shell", &ledger::entry(NEWEST));
     let old = update(
         Some(&disk),
@@ -1064,13 +1075,15 @@ fn a_power_cut_during_an_update_leaves_a_machine_that_starts() {
 
 fn cut_the_power_of_an_update(stored: Option<Release>, image: &[u8], best: Release) {
     let origin = Disk::formatted();
+    // One is enough, as to check an approval takes longer than all the rest.
+    seat_around(&origin, 1);
     if let Some(release) = stored {
         let package = sealed_by(&[0], shell(), release, &working(release));
         origin.plant(Area::Releases, "shell", &package);
     }
     let package = sealed_by(&[0], shell(), NEWEST, image);
     let friends = || vec![friend("tower", NEWEST, package.clone())];
-    let first = quick_boot(&origin);
+    let first = boot(&origin);
     let known = counter(&origin);
     for cut in 0.. {
         let disk = origin.copy();
@@ -1081,7 +1094,7 @@ fn cut_the_power_of_an_update(stored: Option<Release>, image: &[u8], best: Relea
         let between = counter(&disk);
         assert!(between >= known, "the counter went back");
 
-        let after = quick_boot(&disk);
+        let after = boot(&disk);
         assert_eq!(after.raised, Ok(()));
         let runs = after.runs().unwrap();
         let old = working(stored.unwrap_or(RELEASE));
@@ -1089,7 +1102,7 @@ fn cut_the_power_of_an_update(stored: Option<Release>, image: &[u8], best: Relea
         assert!(was_cut || runs == working(best));
         update(Some(&disk), &after.machine, friends());
         assert_eq!(after.runs(), Some(working(best)));
-        assert_eq!(quick_boot(&disk).runs(), Some(working(best)));
+        assert_eq!(boot(&disk).runs(), Some(working(best)));
         assert_eq!(counter(&disk), Some(best));
         if !was_cut {
             assert!(cut > 0);

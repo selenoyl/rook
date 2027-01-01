@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["abi", "courier", "net", "crypto", "drawbridge", "gatehouse", "keep", "remedy", "seal", "signet", "tidings", "user", "vault"]
+members = ["abi", "chancery", "courier", "net", "crypto", "drawbridge", "gatehouse", "keep", "remedy", "seal", "signet", "tidings", "user", "vault"]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 
 # Engineering rules: integer overflow never wraps silently, panics abort,

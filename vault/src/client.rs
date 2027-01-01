@@ -180,6 +180,11 @@ impl<A: Ask> Client<A> {
         self.ask(Question::SetPassword { old, new }, nothing)
     }
 
+    /// Whether this is the password, or the spare key: an error if not.
+    pub fn recognize(&self, password: &[u8]) -> Result<(), Error> {
+        self.ask(Question::Recognize { password }, nothing)
+    }
+
     /// Get a new spare key. The one before opens nothing any more.
     pub fn new_spare(&self, password: &[u8]) -> Result<SpareKey, Error> {
         self.ask(Question::NewSpare { password }, SpareKey::read)

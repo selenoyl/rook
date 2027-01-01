@@ -86,8 +86,6 @@ pub const HOSTILE: Wire = Wire {
 #[derive(Clone)]
 pub struct Machine {
     pub disk: Option<Disk>,
-    /// The package that came with its boot image.
-    pub package: Vec<u8>,
     /// Whether it stops dead when the disk's power is cut. If not, the disk
     /// has failed, and it goes on without.
     pub stops: bool,
@@ -308,14 +306,6 @@ impl Host for Card<'_> {
         self.rng.borrow_mut().bytes(32).try_into().unwrap()
     }
 
-    fn built_in(&self, offset: u64, room: &mut [u8]) -> usize {
-        let package = &self.machine.package;
-        let from = package.get(offset as usize..).unwrap_or_default();
-        let length = from.len().min(room.len());
-        room[..length].copy_from_slice(&from[..length]);
-        length
-    }
-
     fn log(&self, line: Arguments) {
         self.log.borrow_mut().push(line.to_string());
     }
@@ -372,6 +362,11 @@ impl<'a> Rook<'a> {
     /// Gabriel, as Raphael sees him.
     pub fn raphael(&self) -> Client<Program<'_, 'a>> {
         self.program(badge::RAPHAEL)
+    }
+
+    /// Gabriel, as the chancellor sees him.
+    pub fn chancellor(&self) -> Client<Program<'_, 'a>> {
+        self.program(badge::CHANCELLOR)
     }
 
     pub fn program(&self, who: u64) -> Client<Program<'_, 'a>> {

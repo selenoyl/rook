@@ -19,7 +19,6 @@ pub mod files;
 pub mod ne2000;
 pub mod porter;
 pub mod ps2;
-pub mod round_table;
 pub mod tulip;
 
 pub use abi;

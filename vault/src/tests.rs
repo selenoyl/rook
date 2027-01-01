@@ -1,4 +1,5 @@
 use crate::client::{Ask, Client};
+use crate::directory::MAX_UPLOADS;
 use crate::directory::for_tests::{COPY, ENTRY_LEN, FIRST, crc, vouch};
 use crate::service::{MAX_MESSAGE, PART, Question, Service};
 use crate::testing::{PASSWORD, format, open, random, smith};
@@ -319,13 +320,16 @@ fn an_upload_must_be_complete_and_in_order() {
 fn uploads_dont_disturb_each_other() {
     let mut disk = Ram::blank(512);
     let (mut vault, _) = format(&mut disk).unwrap();
-    let files: Vec<_> = (0..4).map(|i| vec![i as u8 + 1; 4 * DATA]).collect();
+    let files: Vec<_> = (0..MAX_UPLOADS)
+        .map(|i| vec![i as u8 + 1; 4 * DATA])
+        .collect();
     for (slot, _) in files.iter().enumerate() {
         vault
             .begin(slot, Area::Home, &name(&format!("{slot}")), 4 * DATA as u64)
             .unwrap();
     }
-    assert_eq!(vault.free_blocks(), vault.capacity() - 16);
+    let taken = 4 * MAX_UPLOADS as u64;
+    assert_eq!(vault.free_blocks(), vault.capacity() - taken);
     for part in 0..4 {
         for (slot, bytes) in files.iter().enumerate() {
             let offset = part * DATA;
@@ -334,7 +338,7 @@ fn uploads_dont_disturb_each_other() {
                 .unwrap();
         }
     }
-    for slot in 0..4 {
+    for slot in 0..files.len() {
         vault.commit(&mut disk, slot).unwrap();
     }
     for (slot, bytes) in files.iter().enumerate() {
@@ -545,7 +549,7 @@ fn a_directory_that_lies_is_refused() {
 }
 
 fn random_area(dice: &mut Dice) -> Area {
-    Area::ALL[dice.below(4)]
+    Area::ALL[dice.below(Area::ALL.len())]
 }
 
 fn random_question(dice: &mut Dice) -> Question<'static> {
@@ -555,7 +559,7 @@ fn random_question(dice: &mut Dice) -> Question<'static> {
     let password = PASSWORDS[dice.below(4)];
     let name = name(["a", "b", "longer.name", "x"][dice.below(4)]);
     let length = [0, 1, 496, 1000, 5000, 70_000][dice.below(6)];
-    match dice.below(13) {
+    match dice.below(14) {
         0 => Question::Info,
         1 => Question::List {
             area,
@@ -583,7 +587,8 @@ fn random_question(dice: &mut Dice) -> Question<'static> {
             old: password,
             new: PASSWORDS[dice.below(4)],
         },
-        _ => Question::NewSpare { password },
+        12 => Question::NewSpare { password },
+        _ => Question::Recognize { password },
     }
 }
 
@@ -612,6 +617,7 @@ fn nonsense_is_answered_with_an_error_and_never_a_panic() {
     let mut service = service(Some(disk));
     let mut room = [0; MAX_MESSAGE];
     let mut dice = Dice(7);
+    let mut password = PASSWORD.to_vec();
     for round in 0..40_000 {
         let question = match round % 2 {
             0 => {
@@ -626,15 +632,15 @@ fn nonsense_is_answered_with_an_error_and_never_a_panic() {
                 bytes[..length].to_vec()
             }
         };
-        let length = service.answer(dice.below(7) as u64, &question, &mut room);
+        let length = service.answer(dice.below(8) as u64, &question, &mut room);
         assert!(room[0] == 0 || (length == 1 && Error::from_byte(room[0]).is_some()));
+        // Even that can be a password.
+        if let (0, Some(Question::SetPassword { new, .. })) = (room[0], Question::read(&question)) {
+            password = new.to_vec();
+        }
     }
-    // It still holds together, whatever the password is by now.
-    let mut disk = service.into_disk().unwrap();
-    let opened = [PASSWORD, b"another password"]
-        .into_iter()
-        .any(|password| smith(|smith| Vault::open(&mut disk, password, smith)).is_ok());
-    assert!(opened);
+    // It still holds together.
+    assert_eq!(opens(&service.into_disk().unwrap(), &password), Ok(()));
 }
 
 /// The service on a disk, which it hasn't opened yet.
@@ -657,24 +663,25 @@ impl Ask for As {
     }
 }
 
-const BADGES: [u64; 5] = [
+const BADGES: [u64; 6] = [
     badge::SHELL,
     badge::RAPHAEL,
     badge::GABRIEL,
     badge::CHECK,
+    badge::CHANCELLOR,
     badge::PORTER,
 ];
 
-fn clients(disk: Ram) -> (Shared, [Client<As>; 5]) {
+fn clients(disk: Ram) -> (Shared, [Client<As>; 6]) {
     let service = Rc::new(RefCell::new(service(Some(disk))));
     let clients = BADGES.map(|badge| Client(As(badge, service.clone())));
     (service, clients)
 }
 
 /// The clients of a new Vault that is open.
-fn clients_of_new(blocks: usize) -> (Shared, [Client<As>; 5]) {
+fn clients_of_new(blocks: usize) -> (Shared, [Client<As>; 6]) {
     let (service, clients) = clients(Ram::blank(blocks));
-    clients[4].format(PASSWORD).unwrap();
+    clients[5].format(PASSWORD).unwrap();
     (service, clients)
 }
 
@@ -692,17 +699,20 @@ fn a_program_reaches_only_its_own_areas() {
         assert!(other.lock().err() == refused);
         assert!(other.set_password(PASSWORD, PASSWORD).err() == refused);
         assert!(other.new_spare(PASSWORD).err() == refused);
+        assert!(other.recognize(PASSWORD).err() == refused);
     }
     porter.format(PASSWORD).unwrap();
     let again = porter.format(PASSWORD).err();
     assert_eq!(again, Some(Error::Foreign), "a Vault isn't blank");
 
     // Who may read and who may write, area by area.
-    let rights: [(Area, [&str; 5]); 4] = [
-        (Area::Home, ["rw", "", "", "rw", ""]),
-        (Area::Releases, ["", "rw", "r", "", ""]),
-        (Area::Ledger, ["", "rw", "", "", ""]),
-        (Area::Keys, ["", "", "rw", "", ""]),
+    let rights: [(Area, [&str; 6]); Area::ALL.len()] = [
+        (Area::Home, ["rw", "", "", "rw", "", ""]),
+        (Area::Releases, ["", "rw", "r", "", "", ""]),
+        (Area::Ledger, ["", "rw", "", "", "", ""]),
+        (Area::Keys, ["", "", "rw", "", "", ""]),
+        (Area::Table, ["", "r", "r", "", "rw", ""]),
+        (Area::Seat, ["", "", "", "", "rw", ""]),
     ];
     for (area, rights) in rights {
         // Whoever may put a file there does.
@@ -735,7 +745,7 @@ fn a_program_reaches_only_its_own_areas() {
 
 #[test]
 fn a_reader_hears_when_the_file_is_replaced() {
-    let (_, [shell, _, _, check, _]) = clients_of_new(512);
+    let (_, [shell, _, _, check, ..]) = clients_of_new(512);
     let f = name("f");
     shell.save(Area::Home, &f, &[1; 1000]).unwrap();
     let found = check.find(Area::Home, &f).unwrap();
@@ -757,7 +767,7 @@ fn a_reader_hears_when_the_file_is_replaced() {
 /// map that does the same.
 #[test]
 fn it_does_what_a_plain_map_would() {
-    let (service, [shell, _, _, check, _]) = clients_of_new(700);
+    let (service, [shell, _, _, check, ..]) = clients_of_new(700);
     let mut map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut dice = Dice(8);
     for _ in 0..1500 {
@@ -982,6 +992,8 @@ fn an_old_password_opens_nothing_any_more() {
     assert_eq!(opens(&disk(), PASSWORD), Ok(()));
 
     porter.set_password(PASSWORD, b"a new password").unwrap();
+    assert_eq!(porter.recognize(PASSWORD), wrong);
+    assert_eq!(porter.recognize(b"a new password"), Ok(()));
     for half in each_half(&disk()) {
         assert_eq!(opens(&half, PASSWORD), wrong);
         assert_eq!(opens(&half, b"a new password"), Ok(()));
@@ -991,6 +1003,8 @@ fn an_old_password_opens_nothing_any_more() {
     assert!(porter.new_spare(PASSWORD).err() == Some(Error::WrongPassword));
     let first = porter.new_spare(b"a new password").unwrap();
     let second = porter.new_spare(first.as_bytes()).unwrap();
+    assert_eq!(porter.recognize(first.as_bytes()), wrong);
+    assert_eq!(porter.recognize(second.as_bytes()), Ok(()));
     for half in each_half(&disk()) {
         assert_eq!(opens(&half, first.as_bytes()), wrong);
         assert_eq!(opens(&half, second.as_bytes()), Ok(()));
@@ -1169,7 +1183,7 @@ fn a_lock_that_would_take_forever_is_refused() {
 
 #[test]
 fn a_locked_vault_tells_nobody_anything() {
-    let (service, [shell, raphael, gabriel, check, porter]) = clients_of_new(512);
+    let (service, [shell, raphael, gabriel, check, chancellor, porter]) = clients_of_new(512);
     let f = name("f");
     shell.save(Area::Home, &f, b"text").unwrap();
     gabriel.save(Area::Keys, &f, b"text").unwrap();
@@ -1178,7 +1192,7 @@ fn a_locked_vault_tells_nobody_anything() {
     let events = service.borrow_mut().disk_mut().unwrap().events.len();
 
     let locked = Err(Error::Locked);
-    for client in [&shell, &raphael, &gabriel, &check, &porter] {
+    for client in [&shell, &raphael, &gabriel, &check, &chancellor, &porter] {
         assert_eq!(client.info(), locked.map(|()| unreachable!()));
     }
     assert_eq!(shell.list(Area::Home, |_| ()), locked);
@@ -1190,6 +1204,7 @@ fn a_locked_vault_tells_nobody_anything() {
     assert_eq!(raphael.commit(), locked);
     assert_eq!(porter.set_password(PASSWORD, b"a new password"), locked);
     assert!(porter.new_spare(PASSWORD).err() == Some(Error::Locked));
+    assert_eq!(porter.recognize(PASSWORD), locked);
     assert!(porter.format(PASSWORD).err() == Some(Error::Foreign));
     assert_eq!(porter.lock(), Ok(()), "locked is locked");
     assert_eq!(porter.unlock(b"something else"), Err(Error::WrongPassword));

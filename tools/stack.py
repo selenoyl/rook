@@ -24,7 +24,7 @@ import subprocess
 import sys
 
 PROGRAMS = "target/x86_64-unknown-none/release"
-USERS = ["michael", "raphael", "gabriel", "vault", "porter", "shell", "check", "ward"]
+USERS = ["michael", "raphael", "gabriel", "vault", "porter", "chancellor", "shell", "check", "ward"]
 LAYOUT = open("keep/src/arch/layout.rs", encoding="utf-8").read()
 # Room that must stay free.
 USER_MARGIN, KEEP_MARGIN = 32 * 1024, 2 * 1024

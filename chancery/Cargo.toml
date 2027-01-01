@@ -1,0 +1,24 @@
+[package]
+name = "chancery"
+description = "Chancery: this machine's seat at the Round Table, and what it approves"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+test = true
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+crypto = { path = "../crypto" }
+gatehouse = { path = "../gatehouse" }
+seal = { path = "../seal" }
+tidings = { path = "../tidings" }
+vault = { path = "../vault" }
+
+[dev-dependencies]
+vault = { path = "../vault", features = ["testing"] }
+
+[lints]
+workspace = true

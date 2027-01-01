@@ -5,6 +5,7 @@ mod world;
 use crate::book::Book;
 use crate::castling::{Parcel, Pieces, TRIES, Which};
 use crate::service::{Question, Trouble};
+use crate::table::{self, Invitation, Reply};
 use crate::trade::{self, Offer};
 use crate::wire::{self, Address, Datagram, MAX_FRAME};
 use crate::{Answer, Host, MAX_ALLIES, Progress};
@@ -12,12 +13,12 @@ use abi::{INTERFACE, Release, TICKS_PER_SECOND, badge};
 use drawbridge::resume::Caller;
 use drawbridge::{Code, SavedKey};
 use seal::package::write_seal;
-use seal::{Kind, Manifest, image_hash};
+use seal::{Kind, Manifest, RoundTable, Seat, image_hash};
 use std::sync::{Mutex, OnceLock};
 use vault::client::Ask;
 use vault::service::PART;
-use vault::testing::{Disk, PASSWORD};
-use vault::{Area, Name};
+use vault::testing::{Asking, Disk, PASSWORD};
+use vault::{Area, Error, Name};
 use world::{BAD, GOOD, HOSTILE, Machine, Rng, Rook, Script, Wire, run};
 
 const OLD: Release = Release(10_000);
@@ -48,10 +49,16 @@ fn shell_package(release: Release) -> Vec<u8> {
     package("shell", INTERFACE, release, 20_000)
 }
 
-fn machine(disk: Option<&Disk>, release: Release) -> Machine {
+/// A disk with this release of the shell, which its machine has sealed.
+fn disk_with(release: Release) -> Disk {
+    let disk = Disk::formatted();
+    disk.plant(Area::Table, "shell", &shell_package(release));
+    disk
+}
+
+fn machine(disk: Option<&Disk>) -> Machine {
     Machine {
         disk: disk.cloned(),
-        package: shell_package(release),
         stops: true,
     }
 }
@@ -76,13 +83,13 @@ fn castle_until_there_is_a_code(rook: &Rook, name: &str) -> Code {
     }
 }
 
-/// The disks of two machines that are allies. The first calls the other one
-/// "tower", and that one calls it "bishop".
+/// The disks of two machines that are allies, and have sealed a release each.
+/// The first calls the other one "tower", and that one calls it "bishop".
 fn allies() -> [Disk; 2] {
     static ALLIES: OnceLock<[Disk; 2]> = OnceLock::new();
     let disks = ALLIES.get_or_init(|| {
-        let disks = [Disk::formatted(), Disk::formatted()];
-        let [a, b] = disks.each_ref().map(|disk| machine(Some(disk), OLD));
+        let disks = [disk_with(OLD), disk_with(OLD)];
+        let [a, b] = disks.each_ref().map(|disk| machine(Some(disk)));
         let one: Script = &|rook| {
             castle(rook, "tower");
         };
@@ -134,7 +141,7 @@ fn two_machines_castle_and_trade() {
 
 fn castle_and_trade(wire: Wire, seed: u64) {
     let codes = Mutex::new(vec![]);
-    let disks = [Disk::formatted(), Disk::formatted()];
+    let disks = [disk_with(OLD), disk_with(NEW)];
     let old: Script = &|rook| {
         let code = castle(rook, "tower");
         codes.lock().unwrap().push(code);
@@ -151,8 +158,8 @@ fn castle_and_trade(wire: Wire, seed: u64) {
         assert_eq!(offer(rook), offered(OLD));
     };
     let machines = [
-        (machine(Some(&disks[0]), OLD), old),
-        (machine(Some(&disks[1]), NEW), new),
+        (machine(Some(&disks[0])), old),
+        (machine(Some(&disks[1])), new),
     ];
     run(wire, seed, vec![], &machines);
     let codes = codes.into_inner().unwrap();
@@ -170,10 +177,7 @@ fn allies_are_still_allies_after_a_restart() {
                 rook.pause_for(7000);
             }
         };
-        let machines = [
-            (machine(Some(&one), OLD), asks),
-            (machine(Some(&other), OLD), asks),
-        ];
+        let machines = [(machine(Some(&one)), asks), (machine(Some(&other)), asks)];
         run(BAD, seed, vec![], &machines);
     }
 }
@@ -187,16 +191,14 @@ fn without_a_disk_they_are_allies_until_the_restart() {
         rook.meet();
         assert_eq!(rook.shell().accept(), Ok(false));
         rook.meet();
-        assert_eq!(offer(rook), offered(OLD));
+        // The ally answers, if only that it has nothing.
+        assert_eq!(offer(rook), Ok(None));
     };
     run(
         GOOD,
         1,
         vec![],
-        &[
-            (machine(None, OLD), script),
-            (machine(Some(&blank), OLD), script),
-        ],
+        &[(machine(None), script), (machine(Some(&blank)), script)],
     );
     assert!(before == *blank.blocks(), "nobody asked to format it");
 }
@@ -212,15 +214,12 @@ fn a_disk_that_is_formatted_meanwhile_gets_the_book() {
         rook.vault().format(PASSWORD).unwrap();
         rook.pause_for(2 * TICKS_PER_SECOND);
         rook.restart();
-        assert_eq!(offer(rook), offered(OLD));
+        assert_eq!(offer(rook), Ok(None));
     };
     let other: Script = &|rook| {
         castle(rook, "bishop");
     };
-    let machines = [
-        (machine(Some(&blank), OLD), script),
-        (machine(None, OLD), other),
-    ];
+    let machines = [(machine(Some(&blank)), script), (machine(None), other)];
     run(GOOD, 1, vec![], &machines);
 }
 
@@ -255,10 +254,7 @@ fn while_the_vault_is_locked_a_machine_is_silent_and_knows_no_keys() {
         assert!(rook.shell().ally(0).unwrap().is_some());
         rook.meet();
     };
-    let machines = [
-        (machine(Some(&one), OLD), asks),
-        (machine(Some(&other), OLD), locks),
-    ];
+    let machines = [(machine(Some(&one)), asks), (machine(Some(&other)), locks)];
     run(GOOD, 1, vec![], &machines);
 }
 
@@ -293,10 +289,7 @@ fn a_line_stays_open_for_a_while() {
             assert!(rook.card.now() - asked < 20);
         }
     };
-    let machines = [
-        (machine(Some(&one), OLD), asks),
-        (machine(Some(&other), OLD), IDLE),
-    ];
+    let machines = [(machine(Some(&one)), asks), (machine(Some(&other)), IDLE)];
     run(GOOD, 1, vec![], &machines);
 }
 
@@ -318,10 +311,7 @@ fn a_bad_network_does_not_end_a_call() {
                     let took = rook.card.now() - asked;
                     assert!(took < 1200, "{took} ticks for 200 KB");
                 };
-                let machines = [
-                    (machine(Some(&one), OLD), asks),
-                    (machine(Some(&other), OLD), IDLE),
-                ];
+                let machines = [(machine(Some(&one)), asks), (machine(Some(&other)), IDLE)];
                 run(bad, seed, vec![], &machines);
             });
         }
@@ -342,8 +332,8 @@ fn every_call_replaces_the_keys() {
     let before = keys();
     let asks: Script = &|rook| assert_eq!(offer(rook), offered(OLD));
     let machines = [
-        (machine(Some(&disks[0]), OLD), asks),
-        (machine(Some(&disks[1]), OLD), IDLE),
+        (machine(Some(&disks[0])), asks),
+        (machine(Some(&disks[1])), IDLE),
     ];
     run(GOOD, 1, vec![], &machines);
     let after = keys();
@@ -379,9 +369,9 @@ fn an_old_packet_from_somewhere_else_does_not_move_an_ally() {
         rook.meet();
     };
     let machines = [
-        (machine(Some(&one), OLD), asks),
-        (machine(Some(&other), OLD), IDLE),
-        (machine(None, OLD), meddles),
+        (machine(Some(&one)), asks),
+        (machine(Some(&other)), IDLE),
+        (machine(None), meddles),
     ];
     run(GOOD, 1, vec![], &machines);
 }
@@ -409,9 +399,9 @@ fn packets_that_somebody_held_back_do_not_keep_a_line_open() {
         rook.pause_for(100);
     };
     let machines = [
-        (machine(Some(&one), OLD), asks),
-        (machine(Some(&other), OLD), IDLE),
-        (machine(None, OLD), holds_them_back),
+        (machine(Some(&one)), asks),
+        (machine(Some(&other)), IDLE),
+        (machine(None), holds_them_back),
     ];
     run(BAD, 1, vec![], &machines);
 }
@@ -435,8 +425,8 @@ fn an_ally_that_was_restarted_is_called_again() {
         }
     };
     let machines = [
-        (machine(Some(&one), OLD), asks),
-        (machine(Some(&other), OLD), restarts),
+        (machine(Some(&one)), asks),
+        (machine(Some(&other)), restarts),
     ];
     run(GOOD, 1, vec![], &machines);
 }
@@ -452,10 +442,7 @@ fn an_ally_that_moves_is_followed() {
         assert_eq!(offer(rook), offered(OLD));
         assert_eq!(calls(rook, 0), before, "it had to call again");
     };
-    let machines = [
-        (machine(Some(&one), OLD), asks),
-        (machine(Some(&other), OLD), IDLE),
-    ];
+    let machines = [(machine(Some(&one)), asks), (machine(Some(&other)), IDLE)];
     run(GOOD, 1, vec![], &machines);
 }
 
@@ -474,7 +461,7 @@ fn an_ally_that_is_off_does_not_answer() {
             Err(Trouble::NoAlly)
         );
     };
-    run(GOOD, 1, vec![], &[(machine(Some(&one), OLD), asks)]);
+    run(GOOD, 1, vec![], &[(machine(Some(&one)), asks)]);
 
     // It goes off in the middle.
     let asks: Script = &|rook| {
@@ -491,8 +478,8 @@ fn an_ally_that_is_off_does_not_answer() {
         rook.switch_off();
     };
     let machines = [
-        (machine(Some(&one), OLD), asks),
-        (machine(Some(&other), OLD), goes_off),
+        (machine(Some(&one)), asks),
+        (machine(Some(&other)), goes_off),
     ];
     run(GOOD, 1, vec![], &machines);
 }
@@ -524,9 +511,9 @@ fn many_allies_can_ask_one_machine() {
             }
         })
         .collect();
-    let mut machines = vec![(machine(Some(&Disk::formatted()), NEW), hub)];
+    let mut machines = vec![(machine(Some(&disk_with(NEW))), hub)];
     for guest in &guests {
-        machines.push((machine(None, OLD), guest));
+        machines.push((machine(None), guest));
     }
     run(GOOD, 1, vec![], &machines);
 }
@@ -545,10 +532,7 @@ fn still_allies(disks: &[Disk; 2]) {
             rook.restart();
         }
     };
-    let machines = [
-        (machine(Some(&one), OLD), asks),
-        (machine(Some(&other), OLD), asks),
-    ];
+    let machines = [(machine(Some(&one)), asks), (machine(Some(&other)), asks)];
     run(GOOD, 1, vec![], &machines);
 }
 
@@ -575,7 +559,7 @@ fn cut_the_power(who: usize, stops: bool) {
             }
         };
         let machines = disks.each_ref().map(|disk| {
-            let mut machine = machine(Some(disk), OLD);
+            let mut machine = machine(Some(disk));
             machine.stops = stops;
             (machine, asks)
         });
@@ -627,8 +611,8 @@ fn a_hard_life(seed: u64) {
         };
         let (one, other) = (asks(Rng::new(seed + 7)), asks(Rng::new(seed + 8)));
         let machines: [(Machine, Script); 2] = [
-            (machine(Some(&disks[0]), OLD), &one),
-            (machine(Some(&disks[1]), OLD), &other),
+            (machine(Some(&disks[0])), &one),
+            (machine(Some(&disks[1])), &other),
         ];
         recorded = run(HOSTILE, seed, recorded, &machines);
         for disk in &disks {
@@ -656,9 +640,9 @@ fn when_the_disk_fails_nobody_gets_an_answer_until_it_works_again() {
         assert!(rook.logged("out of reach"));
         rook.card.disk().cut_after(usize::MAX);
     };
-    let mut keeps_on = machine(Some(&other), OLD);
+    let mut keeps_on = machine(Some(&other));
     keeps_on.stops = false;
-    let machines = [(machine(Some(&one), OLD), asks), (keeps_on, fails)];
+    let machines = [(machine(Some(&one)), asks), (keeps_on, fails)];
     run(GOOD, 1, vec![], &machines);
 }
 
@@ -672,7 +656,7 @@ fn a_book_that_makes_no_sense_is_left_alone() {
             assert_eq!(castled, Err(Trouble::Book));
             assert_eq!(rook.shell().ally(0), Err(Trouble::Book));
         };
-        run(GOOD, 1, vec![], &[(machine(Some(&disk), OLD), script)]);
+        run(GOOD, 1, vec![], &[(machine(Some(&disk)), script)]);
         assert_eq!(disk.file(Area::Keys, "allies").as_deref(), Some(book));
     }
 }
@@ -741,10 +725,7 @@ fn strangers_hear_nothing() {
     let [one, other] = allies();
     // A call between the two that somebody recorded, with all that was said.
     let asks: Script = &|rook| assert_eq!(offer(rook), offered(OLD));
-    let machines = [
-        (machine(Some(&one), OLD), IDLE),
-        (machine(Some(&other), OLD), asks),
-    ];
+    let machines = [(machine(Some(&one)), IDLE), (machine(Some(&other)), asks)];
     let recorded = run(GOOD, 1, vec![], &machines);
 
     let recorded = &recorded;
@@ -773,9 +754,9 @@ fn strangers_hear_nothing() {
         assert_eq!(offer(rook), offered(OLD));
     };
     let machines = [
-        (machine(Some(&one), OLD), IDLE),
-        (machine(None, OLD), stranger),
-        (machine(Some(&other), OLD), asks),
+        (machine(Some(&one)), IDLE),
+        (machine(None), stranger),
+        (machine(Some(&other)), asks),
     ];
     run(GOOD, 1, vec![], &machines);
 }
@@ -804,13 +785,14 @@ fn a_recording_of_all_they_ever_said_gets_no_answer() {
         assert_eq!([rook.sent(0), rook.sent(1)], before);
         rook.meet();
     };
-    let machines = [
-        (machine(None, OLD), castles),
-        (machine(None, OLD), castles),
-        (machine(None, OLD), listens),
-    ];
     // On a bad network the recording has what never arrived, too.
     for (wire, seed) in [(GOOD, 1), (BAD, 2), (BAD, 3), (BAD, 4)] {
+        let disks = [disk_with(OLD), disk_with(OLD)];
+        let machines = [
+            (machine(Some(&disks[0])), castles),
+            (machine(Some(&disks[1])), castles),
+            (machine(None), listens),
+        ];
         run(wire, seed, vec![], &machines);
     }
 }
@@ -835,9 +817,9 @@ fn a_flood_does_not_stop_a_machine() {
         }
     };
     let machines = [
-        (machine(Some(&one), OLD), asks),
-        (machine(Some(&other), OLD), IDLE),
-        (machine(None, OLD), floods),
+        (machine(Some(&one)), asks),
+        (machine(Some(&other)), IDLE),
+        (machine(None), floods),
     ];
     run(GOOD, 1, vec![], &machines);
 }
@@ -855,10 +837,7 @@ fn if_the_people_say_no_nothing_is_kept() {
         assert_eq!(rook.shell().ally(0), Ok(None));
     };
     let disk = Disk::formatted();
-    let machines = [
-        (machine(Some(&disk), OLD), script),
-        (machine(None, OLD), script),
-    ];
+    let machines = [(machine(Some(&disk)), script), (machine(None), script)];
     run(GOOD, 1, vec![], &machines);
     assert_eq!(disk.file(Area::Keys, "allies"), None);
 }
@@ -878,7 +857,7 @@ fn castling_alone_ends_after_a_while() {
         rook.pause_for(1000);
         assert_eq!(rook.sent(0), sent, "it is silent again");
     };
-    run(GOOD, 1, vec![], &[(machine(None, OLD), script)]);
+    run(GOOD, 1, vec![], &[(machine(None), script)]);
 }
 
 #[test]
@@ -916,9 +895,9 @@ fn a_machine_that_goes_away_makes_room_for_another() {
             castle(rook, "bishop");
         };
         let machines = [
-            (machine(None, OLD), goes),
-            (machine(None, OLD), stays),
-            (machine(None, OLD), comes),
+            (machine(None), goes),
+            (machine(None), stays),
+            (machine(None), comes),
         ];
         run(GOOD, seed, vec![], &machines);
     }
@@ -961,10 +940,7 @@ fn nobody_gets_more_than_a_few_guesses_at_the_code() {
         }
         assert_eq!(answers, TRIES);
     };
-    let machines = [
-        (machine(None, OLD), sits_there),
-        (machine(None, OLD), guesses),
-    ];
+    let machines = [(machine(None), sits_there), (machine(None), guesses)];
     run(GOOD, 1, vec![], &machines);
 }
 
@@ -1026,10 +1002,10 @@ fn every_ally_has_a_name_of_its_own() {
         // It still has the line, but nobody is on the other end.
         assert_eq!(offer(rook), Err(Trouble::NoAnswer));
     };
-    let disks = [Disk::formatted(), Disk::formatted()];
+    let disks = [disk_with(OLD), disk_with(OLD)];
     let machines = [
-        (machine(Some(&disks[0]), OLD), hub),
-        (machine(Some(&disks[1]), OLD), other),
+        (machine(Some(&disks[0])), hub),
+        (machine(Some(&disks[1])), other),
     ];
     run(GOOD, 1, vec![], &machines);
 }
@@ -1066,8 +1042,8 @@ fn there_is_an_end_to_how_many_allies_there_can_be() {
         }
     };
     let machines = [
-        (machine(Some(&Disk::formatted()), OLD), hub),
-        (machine(None, OLD), guest),
+        (machine(Some(&Disk::formatted())), hub),
+        (machine(None), guest),
     ];
     run(GOOD, 1, vec![], &machines);
 }
@@ -1080,6 +1056,7 @@ fn each_program_may_ask_only_what_is_its_business() {
         for (who, castles, lists, asks) in [
             (badge::SHELL, true, true, false),
             (badge::RAPHAEL, false, true, true),
+            (badge::CHANCELLOR, false, true, true),
             (badge::CHECK, false, false, false),
             (badge::GABRIEL, false, false, false),
             (0, false, false, false),
@@ -1089,6 +1066,7 @@ fn each_program_may_ask_only_what_is_its_business() {
             assert!(may(gabriel.card()));
             assert_eq!(may(gabriel.ally(0).map(drop)), lists);
             assert_eq!(may(gabriel.offer(9, name).map(drop)), asks);
+            assert_eq!(may(gabriel.table(9).map(drop)), asks);
             assert_eq!(may(gabriel.castle(name)), castles);
             assert_eq!(may(gabriel.castling().map(drop)), castles);
             assert_eq!(may(gabriel.accept().map(drop)), castles);
@@ -1096,7 +1074,7 @@ fn each_program_may_ask_only_what_is_its_business() {
             assert_eq!(may(gabriel.forget(named("nobody"))), castles);
         }
     };
-    run(GOOD, 1, vec![], &[(machine(Some(&one), OLD), script)]);
+    run(GOOD, 1, vec![], &[(machine(Some(&one)), script)]);
 }
 
 // What allies have for each other.
@@ -1104,13 +1082,14 @@ fn each_program_may_ask_only_what_is_its_business() {
 #[test]
 fn the_newest_release_that_fits_is_offered() {
     let [one, other] = allies();
+    other.plant(Area::Table, "shell", &shell_package(NEW));
     let (shell, newer) = (named("shell"), Release(12_000));
     let asks: Script = &|rook| {
-        // From the boot image, as there is nothing in the Vault.
+        // The one that it sealed itself.
         assert_eq!(offer(rook), offered(NEW));
         rook.meet();
         rook.meet();
-        // From the Vault, which has a newer one.
+        // By now it got a newer one from somebody else.
         let found = offer(rook).unwrap().unwrap();
         assert_eq!(found.release, newer);
         assert!(fetch(rook, found) == package("shell", INTERFACE, newer, 50_000));
@@ -1158,28 +1137,121 @@ fn the_newest_release_that_fits_is_offered() {
         plant(&package("shell", INTERFACE + 1, Release(13_000), 50_000));
         rook.meet();
     };
-    let machines = [
-        (machine(Some(&one), OLD), asks),
-        (machine(Some(&other), NEW), has),
-    ];
+    let machines = [(machine(Some(&one)), asks), (machine(Some(&other)), has)];
     run(GOOD, 1, vec![], &machines);
 }
 
 #[test]
 fn what_is_no_package_is_not_offered() {
+    let good = shell_package(NEW);
     for nothing in [
         vec![],
         vec![0; 20],
         vec![0xff; 5000],
         package("check", INTERFACE, NEW, 9),
+        // Cut short, or too long.
+        good[..30].to_vec(),
+        good[..good.len() - 1].to_vec(),
+        [&good[..], &[0]].concat(),
     ] {
         let [one, other] = allies();
-        other.plant(Area::Releases, "shell", &nothing);
+        for area in [Area::Releases, Area::Table] {
+            other.plant(area, "shell", &nothing);
+        }
         let asks: Script = &|rook| assert_eq!(offer(rook), Ok(None));
-        let mut has = machine(Some(&other), OLD);
-        has.package = nothing;
-        let machines = [(machine(Some(&one), OLD), asks), (has, IDLE)];
+        let machines = [(machine(Some(&one)), asks), (machine(Some(&other)), IDLE)];
         run(GOOD, 1, vec![], &machines);
+    }
+}
+
+/// A seat. Nobody signs anything here, so it needs no secret.
+fn seat(number: u8) -> Seat {
+    Seat {
+        ed_public: [number; 32],
+        slhdsa_public: [number + 100; 32],
+    }
+}
+
+#[test]
+fn allies_tell_each_other_their_round_table() {
+    let [one, other] = allies();
+    let (seat, table) = (seat(1), RoundTable::of_two(seat(1), seat(2)).unwrap());
+    let theirs = |rook: &Rook| rook.chancellor().table(0).unwrap();
+    let asks: Script = &|rook| {
+        assert!(theirs(rook).is_none());
+        rook.meet();
+        rook.meet();
+        assert!(theirs(rook).is_none(), "the seat is for somebody else");
+        rook.meet();
+        rook.meet();
+        assert!(theirs(rook) == Some(Reply::Seat(seat)));
+        rook.meet();
+        rook.meet();
+        assert!(theirs(rook) == Some(Reply::Table(table.clone())));
+        rook.meet();
+        rook.meet();
+        assert!(theirs(rook) == Some(Reply::Seat(seat)));
+    };
+    let has: Script = &|rook| {
+        let vault = rook.messenger.borrow().files.0.instead(badge::CHANCELLOR);
+        let invite = |with| {
+            let with = named(with);
+            Invitation::save(&vault, Some(&Invitation { seat, with })).unwrap();
+        };
+        rook.meet();
+        // Its name for the other one is "bishop".
+        invite("tower");
+        rook.meet();
+        rook.meet();
+        invite("bishop");
+        rook.meet();
+        rook.meet();
+        table::save(&vault, Some(&table)).unwrap();
+        rook.meet();
+        rook.meet();
+        table::save(&vault, None).unwrap();
+        rook.meet();
+    };
+    let machines = [(machine(Some(&one)), asks), (machine(Some(&other)), has)];
+    run(GOOD, 1, vec![], &machines);
+}
+
+#[test]
+fn the_table_in_the_vault_is_what_was_written_or_an_error() {
+    let disk = Disk::formatted();
+    let chancellor = Asking::on(Some(&disk), badge::CHANCELLOR);
+    let raphael = chancellor.0.instead(badge::RAPHAEL);
+    let seats: Vec<Seat> = (1..=8).map(seat).collect();
+    assert!(table::load(&raphael) == Ok(None));
+    assert_eq!(table::save(&chancellor, None), Ok(()), "there was none");
+    for table in [
+        RoundTable::of_two(seats[0], seats[1]).unwrap(),
+        RoundTable::new(u64::MAX, 7, &seats).unwrap(),
+    ] {
+        assert_eq!(table::save(&raphael, Some(&table)), Err(Error::NotAllowed));
+        table::save(&chancellor, Some(&table)).unwrap();
+        assert!(table::load(&raphael) == Ok(Some(table)));
+    }
+    table::save(&chancellor, None).unwrap();
+    assert!(table::load(&raphael) == Ok(None));
+
+    let invitation = Invitation {
+        seat: seats[3],
+        with: named("a-name-that-has-32-letters-in-it"),
+    };
+    assert!(Invitation::load(&chancellor) == Ok(None));
+    Invitation::save(&chancellor, Some(&invitation)).unwrap();
+    assert!(Invitation::load(&chancellor) == Ok(Some(invitation)));
+    Invitation::save(&chancellor, None).unwrap();
+    assert!(Invitation::load(&chancellor) == Ok(None));
+
+    for nonsense in [&b""[..], b"ROOKTBL1", b"ROOKSEAT", &[7; 104], &[7; 5000]] {
+        for file in ["table", "seat"] {
+            disk.plant(Area::Table, file, nonsense);
+        }
+        let raphael = Asking::on(Some(&disk), badge::RAPHAEL);
+        assert!(table::load(&raphael) == Err(Error::Damaged));
+        assert!(Invitation::load(&raphael) == Err(Error::Damaged));
     }
 }
 
@@ -1337,9 +1409,9 @@ fn nonsense_from_the_network_does_no_harm() {
                 let one: Script = &|rook| people(rook, "tower");
                 let other: Script = &|rook| people(rook, "bishop");
                 let machines = [
-                    (machine(Some(&disks[0]), OLD), one),
-                    (machine(Some(&disks[1]), OLD), other),
-                    (machine(None, OLD), meddles),
+                    (machine(Some(&disks[0])), one),
+                    (machine(Some(&disks[1])), other),
+                    (machine(None), meddles),
                 ];
                 run(GOOD, seed, vec![], &machines);
             });
@@ -1371,7 +1443,7 @@ fn nonsense_from_other_programs_does_no_harm() {
             }
         }
     };
-    run(GOOD, 1, vec![], &[(machine(Some(&one), OLD), script)]);
+    run(GOOD, 1, vec![], &[(machine(Some(&one)), script)]);
 }
 
 #[test]
@@ -1380,7 +1452,7 @@ fn nonsense_from_an_ally_is_no_question() {
     for _ in 0..200_000 {
         let length = rng.below(60);
         let mut question = rng.bytes(length);
-        for (byte, right) in question.iter_mut().zip([1, 1 + rng.below(3) as u8]) {
+        for (byte, right) in question.iter_mut().zip([1, 1 + rng.below(4) as u8]) {
             *byte = right;
         }
         if let Some(read) = trade::Question::read(&question) {
@@ -1389,5 +1461,7 @@ fn nonsense_from_an_ally_is_no_question() {
             assert_eq!(again[..length], question);
         }
         let _ = Offer::read(&question);
+        // That takes one of two magic words.
+        assert!(Reply::read(&question).is_none());
     }
 }

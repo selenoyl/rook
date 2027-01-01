@@ -151,7 +151,7 @@ impl Error {
         Error::NoRandom,
     ];
 
-    fn from_byte(byte: u8) -> Option<Error> {
+    pub fn from_byte(byte: u8) -> Option<Error> {
         Error::ALL.into_iter().find(|&e| e as u8 == byte)
     }
 

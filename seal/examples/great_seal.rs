@@ -1,40 +1,39 @@
-//! The development Round Table: seals an update on the build machine.
+//! A Round Table to practice with: it seals the updates that the tests use.
 //!
 //!     great_seal PROGRAM RELEASE IMAGE PACKAGE
-//!     great_seal --seats
+//!     great_seal --table NEEDED FILE
 //!
 //! The first seals the program in the file IMAGE, as that release of PROGRAM
 //! ("shell 0.10.1"), and writes the seal and the image to the file PACKAGE.
-//! The second prints the Table's public keys as Rust.
+//! The second writes the Table as a file, as the Vault keeps it, where NEEDED
+//! seats have to approve.
 //!
-//! The Table has three seats and needs two. Here seats 0 and 2 sign, as if
-//! seat 1 were away. Their secrets are fixed and public, right below, so
-//! that anyone can build Rook and the tests come out the same. THEY PROTECT
-//! NOTHING. A real Table's seats are made on separate offline devices and
-//! their secrets never leave them.
-//!
-//! What matters is where this runs: on the build machine. Rook itself holds
-//! only the public keys, in user/src/round_table.rs.
+//! The Table has three seats. Here seats 0 and 2 sign, as if seat 1 were away.
+//! Their secrets are public, as anyone can make them from the names below, so
+//! that the tests come out the same everywhere. THEY PROTECT NOTHING. No Rook
+//! goes by this Table, unless a test puts it on its disk, or somebody castles
+//! with the stand-in that the tests have for an ally, and agrees to his Table.
 
 use abi::{INTERFACE, Release};
 use seal::package::{MAX_SEAL, write_seal};
-use seal::{Approval, Kind, Manifest, SeatKeys, image_hash};
+use seal::{Approval, Kind, MAX_TABLE, Manifest, RoundTable, SeatKeys, image_hash};
 use std::error::Error;
 
-const SEATS: [[u8; 32]; 3] = [[0xA1; 32], [0xA2; 32], [0xA3; 32]];
+const SEATS: [&str; 3] = ["practice seat 0", "practice seat 1", "practice seat 2"];
 const SIGNING: [usize; 2] = [0, 2];
 const TABLE_VERSION: u64 = 1;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["--seats"] => {
-            print_seats();
-            Ok(())
-        }
+        ["--table", needed, file] => write_table(needed.parse()?, file),
         [program, release, image, package] => seal_image(program, release, image, package),
-        _ => Err("usage: great_seal PROGRAM RELEASE IMAGE PACKAGE | great_seal --seats".into()),
+        _ => Err("usage: great_seal PROGRAM RELEASE IMAGE PACKAGE | --table NEEDED FILE".into()),
     }
+}
+
+fn keys(name: &str) -> SeatKeys {
+    SeatKeys::from_secret(&crypto::sha3_256(name.as_bytes()))
 }
 
 fn seal_image(program: &str, release: &str, from: &str, to: &str) -> Result<(), Box<dyn Error>> {
@@ -47,7 +46,7 @@ fn seal_image(program: &str, release: &str, from: &str, to: &str) -> Result<(), 
         table_version: TABLE_VERSION,
         expiry: u64::MAX,
     };
-    let sigs = SIGNING.map(|seat| (seat, SeatKeys::from_secret(&SEATS[seat]).approve(&manifest)));
+    let sigs = SIGNING.map(|seat| (seat, keys(SEATS[seat]).approve(&manifest)));
     let approvals = sigs
         .each_ref()
         .map(|(seat, sig)| Approval { seat: *seat, sig });
@@ -70,12 +69,11 @@ fn seal_image(program: &str, release: &str, from: &str, to: &str) -> Result<(), 
     Ok(())
 }
 
-fn print_seats() {
-    for secret in &SEATS {
-        let seat = SeatKeys::from_secret(secret).public();
-        println!("    Seat {{");
-        println!("        ed_public: {:#04x?},", seat.ed_public);
-        println!("        slhdsa_public: {:#04x?},", seat.slhdsa_public);
-        println!("    }},");
-    }
+fn write_table(needed: u8, to: &str) -> Result<(), Box<dyn Error>> {
+    let seats = SEATS.map(|name| keys(name).public());
+    let table = RoundTable::new(TABLE_VERSION, needed, &seats).ok_or("that can't be a Table")?;
+    let mut bytes = [0; MAX_TABLE];
+    let length = table.write(&mut bytes).ok_or("the Table doesn't fit")?;
+    std::fs::write(to, &bytes[..length]).map_err(|e| format!("{to}: {e}"))?;
+    Ok(())
 }

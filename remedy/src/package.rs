@@ -4,6 +4,10 @@
 //! single byte of the image until that is good: who it is for, which release
 //! it is, and who signed it. Then the image goes to the Keep, part by part,
 //! and the Keep's hash of it has to be the one that was sealed.
+//!
+//! One that comes from the Vault has been through all that before. So there it
+//! doesn't matter who signed it, and it still starts on a machine that goes by
+//! another Round Table since.
 
 use crate::{Keep, Program};
 use abi::{INTERFACE, MAX_IMAGE, Release};
@@ -57,6 +61,15 @@ impl core::fmt::Display for Refusal {
     }
 }
 
+/// Who says that a release is good.
+#[derive(Clone, Copy)]
+pub enum Word<'a> {
+    /// The Round Table, if enough of it signed.
+    Table(&'a RoundTable),
+    /// The Vault, which only Raphael puts releases in, and only good ones.
+    Vault,
+}
+
 /// A package, as far as it has arrived.
 pub struct Package {
     program: Program,
@@ -106,7 +119,7 @@ impl Package {
     pub fn take(
         &mut self,
         got: usize,
-        table: &RoundTable,
+        word: Word,
         keep: &impl Keep,
     ) -> Result<Option<Release>, Refusal> {
         let got = got.min(self.wants().1.len());
@@ -118,7 +131,7 @@ impl Package {
             None if held.len() < HEADER_LEN => return Ok(None),
             None => {
                 let header = Header::read(held).ok_or(Refusal::Foreign)?;
-                check(&header, table, self.program, self.floor)?;
+                check(&header, word, self.program, self.floor)?;
                 if header.package_len() != self.length {
                     return Err(Refusal::Length);
                 }
@@ -129,7 +142,9 @@ impl Package {
             let Some(seal) = held.get(..header.seal_len()) else {
                 return Ok(None);
             };
-            check_signatures(seal, &header, table)?;
+            if let Word::Table(table) = word {
+                check_signatures(seal, &header, table)?;
+            }
             self.sealed = true;
         }
 
@@ -156,12 +171,7 @@ impl Package {
 }
 
 /// Whether a package with this header is worth reading on.
-fn check(
-    header: &Header,
-    table: &RoundTable,
-    program: Program,
-    floor: Release,
-) -> Result<(), Refusal> {
+fn check(header: &Header, word: Word, program: Program, floor: Release) -> Result<(), Refusal> {
     let wanted = Kind::image(program.name, INTERFACE).ok_or(Refusal::Foreign)?;
     if let (Kind::Image { program: a, .. }, Kind::Image { program: b, .. }) =
         (header.manifest.kind, wanted)
@@ -170,10 +180,16 @@ fn check(
     {
         return Err(Refusal::Interface);
     }
-    // An installed release starts even after its approval has expired, and
-    // there is no clock yet to go by for a new one.
+    // There is no clock yet to go by.
     let now = 0;
-    header.manifest.applies(table, wanted, now, floor.0)?;
+    match word {
+        Word::Table(table) => header.manifest.applies(table, wanted, now, floor.0)?,
+        Word::Vault if header.manifest.kind != wanted => return Err(SealError::WrongKind.into()),
+        Word::Vault if header.manifest.version < floor.0 => {
+            return Err(SealError::Rollback.into());
+        }
+        Word::Vault => {}
+    }
     if u64::from(header.image_len) > MAX_IMAGE {
         return Err(Refusal::TooLarge);
     }

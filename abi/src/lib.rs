@@ -27,7 +27,7 @@ pub use release::Release;
 /// The version of this interface: the calls below, and what the services say
 /// to each other. An update names the one it was built for, and runs on no
 /// other.
-pub const INTERFACE: u32 = 3;
+pub const INTERFACE: u32 = 4;
 
 /// The release this was built as. The tests build newer ones by setting
 /// `ROOK_RELEASE`.
@@ -296,6 +296,7 @@ pub mod badge {
     pub const GABRIEL: u64 = 3;
     pub const CHECK: u64 = 4;
     pub const PORTER: u64 = 5;
+    pub const CHANCELLOR: u64 = 6;
 }
 
 /// The one argument a program starts with: its role in the low byte, above

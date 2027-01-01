@@ -1,13 +1,14 @@
 //! An ally for the tests: a Gabriel that runs on Linux, and offers whatever
 //! package he is given, good or bad.
 //!
-//! Usage: ally MINE THEIRS PACKAGE [leaves]
+//! Usage: ally MINE THEIRS TABLE PACKAGE [leaves]
 //!
 //! His network is like QEMU's `-netdev socket,udp=…`: each datagram between
 //! the ports MINE and THEIRS of this machine holds an Ethernet frame. He
 //! castles with the first who does the same, prints the code, and says yes
-//! to it. Then he answers his ally until he is stopped. With `leaves` he is
-//! gone once somebody asks for the second half of the package.
+//! to it. Then he answers his ally until he is stopped. He goes by the Round
+//! Table in the file TABLE. With `leaves` he is gone once somebody asks for
+//! the second half of the package.
 
 use abi::badge;
 use std::cell::RefCell;
@@ -19,17 +20,16 @@ use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 use tidings::wire::MAX_FRAME;
 use tidings::{Client, Host, Messenger, Progress};
-use vault::Name;
 use vault::client::Ask;
+use vault::service::Question;
 use vault::testing::{Asking, Disk};
+use vault::{Area, Name};
 
 /// What he has instead of a machine.
 struct Linux {
     socket: UdpSocket,
     random: File,
     began: Instant,
-    package: Vec<u8>,
-    leaves: bool,
 }
 
 impl Host for Linux {
@@ -60,17 +60,6 @@ impl Host for Linux {
         bytes
     }
 
-    fn built_in(&self, offset: u64, room: &mut [u8]) -> usize {
-        let offset = offset as usize;
-        if self.leaves && offset > self.package.len() / 2 {
-            std::process::exit(0);
-        }
-        let rest = self.package.get(offset..).unwrap_or_default();
-        let length = rest.len().min(room.len());
-        room[..length].copy_from_slice(&rest[..length]);
-        length
-    }
-
     fn log(&self, line: Arguments) {
         eprintln!("{line}");
     }
@@ -79,8 +68,23 @@ impl Host for Linux {
     fn forget(&mut self) {}
 }
 
+/// His way to the Vault, and how much he may read of a file there before he is
+/// gone.
+struct Until(Asking, u64);
+
+impl Ask for Until {
+    fn ask(&self, question: &[u8], room: &mut [u8]) -> Option<usize> {
+        if let Some(Question::Read { offset, .. }) = Question::read(question)
+            && offset > self.1
+        {
+            std::process::exit(0);
+        }
+        self.0.ask(question, room)
+    }
+}
+
 /// He is asked as the shell would ask him.
-struct Here<'a>(&'a RefCell<Messenger<Asking, Linux>>);
+struct Here<'a>(&'a RefCell<Messenger<Until, Linux>>);
 
 impl Ask for Here<'_> {
     fn ask(&self, question: &[u8], room: &mut [u8]) -> Option<usize> {
@@ -91,10 +95,12 @@ impl Ask for Here<'_> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mine, theirs, package, leaves) = match &args[..] {
-        [mine, theirs, package] => (mine, theirs, package, false),
-        [mine, theirs, package, leaves] if leaves == "leaves" => (mine, theirs, package, true),
-        _ => return Err("usage: ally MINE THEIRS PACKAGE [leaves]".into()),
+    let (args, leaves) = match &args[..] {
+        [args @ .., last] if last == "leaves" => (args, true),
+        args => (args, false),
+    };
+    let [mine, theirs, table, package] = args else {
+        return Err("usage: ally MINE THEIRS TABLE PACKAGE [leaves]".into());
     };
     let mine: u16 = mine.parse()?;
     let socket = UdpSocket::bind(("127.0.0.1", mine))?;
@@ -104,10 +110,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         socket,
         random: File::open("/dev/urandom")?,
         began: Instant::now(),
-        package: std::fs::read(package)?,
-        leaves,
     };
-    let files = Asking::on(Some(&Disk::formatted()), badge::GABRIEL);
+    let (table, package) = (std::fs::read(table)?, std::fs::read(package)?);
+    let disk = Disk::formatted();
+    disk.plant(Area::Table, "table", &table);
+    disk.plant(Area::Releases, "shell", &package);
+    let until = match leaves {
+        true => package.len() as u64 / 2,
+        false => u64::MAX,
+    };
+    let files = Asking::on(Some(&disk), badge::GABRIEL).0;
+    let files = vault::client::Client(Until(files, until));
     let [high, low] = mine.to_be_bytes();
     let card = [0x52, 0x54, 0, 0, high, low];
     let gabriel = RefCell::new(Messenger::new(files, linux, card));

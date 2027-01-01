@@ -13,7 +13,6 @@
 //!   handle 0  the network card: a Card Writ, or an I/O Writ for its ports
 //!   handle 1  listen for questions
 //!   handle 2  ask the Vault, where he keeps the book of allies
-//!   handle 3  read the shell's package, which came with the boot image
 
 #![no_std]
 #![no_main]
@@ -31,7 +30,6 @@ use user::{Error, FOREVER};
 const CARD: u64 = 0;
 const ASKED: u64 = 1;
 const VAULT: u64 = 2;
-const PACKAGE: u64 = 3;
 
 /// Room for the longest question, which is a short one.
 const QUESTION: usize = 256;
@@ -146,10 +144,6 @@ impl Host for Post {
             user::exit(1);
         }
         bytes
-    }
-
-    fn built_in(&self, offset: u64, room: &mut [u8]) -> usize {
-        user::read(PACKAGE, offset, room).unwrap_or(0)
     }
 
     fn log(&self, line: Arguments) {

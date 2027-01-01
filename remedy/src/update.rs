@@ -1,19 +1,20 @@
 //! Getting a newer release from an ally.
 //!
 //! An ally is asked which release it has, and then for that release, part by
-//! part. It is believed in nothing: what it sends is checked like what is in
-//! the Vault. An ally that lies, or stops halfway, costs some time, and then
-//! the next one gets its turn.
+//! part. It is believed in nothing: what it sends has to have the seal of the
+//! Round Table that this machine goes by. An ally that lies, or stops halfway,
+//! costs some time, and then the next one gets its turn.
 //!
 //! The package goes to the Vault as it arrives, but has no name there until
 //! the release has worked. So the one that worked before is there to go back
 //! to, and a power cut at any moment leaves one of the two.
 
-use crate::{Healer, Keep, Package, Program, Refusal};
+use crate::{Healer, Keep, Package, Program, Refusal, Word};
 use abi::{Release, TICKS_PER_SECOND, arg, status};
 use core::cmp::Reverse;
+use seal::RoundTable;
 use tidings::trade::Offer;
-use tidings::{MAX_ALLIES, Trouble};
+use tidings::{MAX_ALLIES, Trouble, table};
 use vault::client::Ask;
 use vault::{Area, Name};
 
@@ -98,6 +99,9 @@ pub enum Outcome {
     UpToDate(Release),
     /// There is no ally to ask.
     Alone,
+    /// This machine goes by no Round Table, so nothing an ally has can be
+    /// good. With the reason, if it isn't that there never was one.
+    NoTable(Option<vault::Error>),
 }
 
 /// Why a release didn't arrive.
@@ -119,6 +123,18 @@ struct Arrived {
     kept: Result<(), vault::Error>,
 }
 
+/// What is looked for.
+struct Wanted<'a> {
+    program: Program,
+    file: Name,
+    /// The oldest release that will do.
+    floor: Release,
+    /// Who has to have sealed it.
+    table: &'a RoundTable,
+    /// When to give up.
+    end: u64,
+}
+
 /// Where a release can be had.
 #[derive(Clone, Copy)]
 struct Source {
@@ -136,6 +152,14 @@ impl<A: Ask, K: Keep> Healer<A, K> {
         allies: &impl Allies,
         tell: &mut impl FnMut(Event),
     ) -> Result<Outcome, Trouble> {
+        if allies.ally(0)?.is_none() {
+            return Ok(Outcome::Alone);
+        }
+        let table = match table::load(&self.files) {
+            Ok(Some(table)) => table,
+            Ok(None) => return Ok(Outcome::NoTable(None)),
+            Err(why) => return Ok(Outcome::NoTable(Some(why))),
+        };
         let Program { name, writ } = program;
         let end = self.keep.now().saturating_add(LIMIT);
         let seen = self.keep.watch(writ);
@@ -148,13 +172,20 @@ impl<A: Ask, K: Keep> Healer<A, K> {
         let floor = counter.max(Release(running.0.saturating_add(1)));
 
         let file = program.file().map_err(|_| Trouble::BadQuestion)?;
+        let wanted = Wanted {
+            program,
+            file,
+            floor,
+            table: &table,
+            end,
+        };
         let mut sources = [None; MAX_ALLIES];
-        let (mut from, mut alone) = (0, true);
+        let mut from = 0;
         for source in &mut sources {
             let Some((place, ally)) = allies.ally(from)? else {
                 break;
             };
-            (from, alone) = (place.saturating_add(1), false);
+            from = place.saturating_add(1);
             let offer = allies.offer(place, file);
             tell(Event::Heard(&ally, offer.map(|offer| Some(offer?.release))));
             *source = offer
@@ -162,9 +193,6 @@ impl<A: Ask, K: Keep> Healer<A, K> {
                 .flatten()
                 .filter(|offer| offer.release >= floor)
                 .map(|offer| Source { place, ally, offer });
-        }
-        if alone {
-            return Ok(Outcome::Alone);
         }
         if sources.iter().all(Option::is_none) {
             return Ok(Outcome::UpToDate(running));
@@ -178,18 +206,17 @@ impl<A: Ask, K: Keep> Healer<A, K> {
                 break;
             }
             let ally = &source.ally;
-            let Arrived { release, kept } =
-                match self.fetch(program, file, floor, allies, source, end, tell) {
-                    Ok(arrived) => arrived,
-                    Err(Failure::Lost) => {
-                        tell(Event::Lost(ally));
-                        continue;
-                    }
-                    Err(Failure::Refused(why)) => {
-                        self.refuse(name, ally, why, tell);
-                        continue;
-                    }
-                };
+            let Arrived { release, kept } = match self.fetch(&wanted, allies, source, tell) {
+                Ok(arrived) => arrived,
+                Err(Failure::Lost) => {
+                    tell(Event::Lost(ally));
+                    continue;
+                }
+                Err(Failure::Refused(why)) => {
+                    self.refuse(name, ally, why, tell);
+                    continue;
+                }
+            };
             if let Err(why) = kept {
                 tell(Event::Fleeting(why));
             }
@@ -228,25 +255,22 @@ impl<A: Ask, K: Keep> Healer<A, K> {
     }
 
     /// Get a release from an ally, checked as it arrives.
-    #[allow(clippy::too_many_arguments)]
     fn fetch(
         &self,
-        program: Program,
-        file: Name,
-        floor: Release,
+        wanted: &Wanted,
         allies: &impl Allies,
         source: &Source,
-        end: u64,
         tell: &mut impl FnMut(Event),
     ) -> Result<Arrived, Failure> {
+        let Wanted { file, table, .. } = *wanted;
         let Source { place, ally, offer } = source;
         if offer.length == 0 {
             return Err(Refusal::Foreign.into());
         }
         let mut heard = self.keep.now();
-        let end = end.min(heard.saturating_add(LIMIT_EACH));
+        let end = wanted.end.min(heard.saturating_add(LIMIT_EACH));
         let mut kept = self.files.begin(Area::Releases, &file, offer.length);
-        let mut package = Package::new(program, floor, offer.length);
+        let mut package = Package::new(wanted.program, wanted.floor, offer.length);
         let arriving = |done| Event::Arriving {
             from: ally,
             release: offer.release,
@@ -275,7 +299,7 @@ impl<A: Ask, K: Keep> Healer<A, K> {
             }
             tell(arriving(offset.saturating_add(got as u64)));
             kept = kept.and_then(|()| self.files.put(offset, room));
-            if let Some(release) = package.take(got, &self.table, &self.keep)? {
+            if let Some(release) = package.take(got, Word::Table(table), &self.keep)? {
                 return Ok(Arrived { release, kept });
             }
         }

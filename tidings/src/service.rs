@@ -1,12 +1,14 @@
 //! What Gabriel does for the other programs on this machine, and for whom.
 //!
 //! The shell has him castle, and keeps the list of allies. Raphael asks the
-//! allies for newer releases. Neither ever sees a key.
+//! allies for newer releases, and the chancellor for their Round Table. None
+//! of them ever sees a key.
 //!
 //! A question is its kind, one byte, and what goes with it. An answer is 0
 //! and what was asked for, or the number of a [`Trouble`].
 
 use crate::castling::Progress;
+use crate::table::Reply;
 use crate::trade::{self, MAX_QUESTION, Offer};
 use abi::{INTERFACE, MAX_MESSAGE, Release, badge};
 use drawbridge::Code;
@@ -98,8 +100,10 @@ impl<'a> Question<'a> {
     pub fn is_for(&self, who: u64) -> bool {
         match self {
             Question::Card => true,
-            Question::Ally { .. } => who == badge::SHELL || who == badge::RAPHAEL,
-            Question::Ask { .. } => who == badge::RAPHAEL,
+            Question::Ally { .. } => {
+                matches!(who, badge::SHELL | badge::RAPHAEL | badge::CHANCELLOR)
+            }
+            Question::Ask { .. } => who == badge::RAPHAEL || who == badge::CHANCELLOR,
             _ => who == badge::SHELL,
         }
     }
@@ -147,7 +151,7 @@ impl Trouble {
         Trouble::NoRandom,
     ];
 
-    fn from_byte(byte: u8) -> Option<Trouble> {
+    pub fn from_byte(byte: u8) -> Option<Trouble> {
         Trouble::ALL.into_iter().find(|&t| t as u8 == byte)
     }
 }
@@ -261,6 +265,17 @@ impl<A: Ask> Client<A> {
 
     pub fn forget(&self, name: Name) -> Result<(), Trouble> {
         self.ask_him(Question::Forget { name }, |_| Some(()))
+    }
+
+    /// Ask the ally in this place which Round Table it goes by. None if it has
+    /// none, and doesn't want to found one with us.
+    pub fn table(&self, place: u8) -> Result<Option<Reply>, Trouble> {
+        self.ask_ally(place, trade::Question::Table, |it| {
+            if it.is_empty() {
+                return Some(None);
+            }
+            Some(Some(Reply::read(it)?))
+        })
     }
 
     /// Ask the ally in this place which release of a program it has.

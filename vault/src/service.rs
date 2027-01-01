@@ -80,6 +80,10 @@ pub enum Question<'a> {
     NewSpare {
         password: &'a [u8],
     },
+    /// Is this the password, or the spare key?
+    Recognize {
+        password: &'a [u8],
+    },
 }
 
 impl<'a> Question<'a> {
@@ -144,6 +148,10 @@ impl<'a> Question<'a> {
                 out.put(&[12])?;
                 secret(&mut out, password)?;
             }
+            Question::Recognize { password } => {
+                out.put(&[13])?;
+                secret(&mut out, password)?;
+            }
         }
         Some(out.used())
     }
@@ -204,6 +212,9 @@ impl<'a> Question<'a> {
                 new: secret(&mut from)?,
             },
             12 => Question::NewSpare {
+                password: secret(&mut from)?,
+            },
+            13 => Question::Recognize {
                 password: secret(&mut from)?,
             },
             _ => return None,
@@ -280,6 +291,10 @@ fn may(who: u64, area: Area, change: bool) -> bool {
         (Area::Releases, badge::GABRIEL) => !change,
         (Area::Ledger, badge::RAPHAEL) => true,
         (Area::Keys, badge::GABRIEL) => true,
+        // Raphael goes by the Table, and Gabriel tells allies about it. Both
+        // take it from the chancellor, and nobody but him has use for a seat.
+        (Area::Table, badge::RAPHAEL | badge::GABRIEL) => !change,
+        (Area::Table | Area::Seat, badge::CHANCELLOR) => true,
         _ => false,
     }
 }
@@ -300,6 +315,7 @@ fn upload_of(who: u64) -> Result<usize, Error> {
         badge::RAPHAEL => Ok(1),
         badge::GABRIEL => Ok(2),
         badge::CHECK => Ok(3),
+        badge::CHANCELLOR => Ok(4),
         _ => Err(Error::NotAllowed),
     }
 }
@@ -483,6 +499,10 @@ impl<'a, D: BlockDevice> Service<'a, D> {
                 let vault = vault.as_mut().map_err(|e| *e)?;
                 vault.recognizes(password, smith)?;
                 put(vault.new_spare(disk, smith)?.as_bytes())
+            }
+            Question::Recognize { password } => {
+                keeps_the_key(who)?;
+                vault.as_ref().map_err(|e| *e)?.recognizes(password, smith)
             }
         }
     }

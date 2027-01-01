@@ -6,6 +6,10 @@
 //! asks for the password below it. All else that takes a password goes through
 //! him too, so the shell never sees one.
 //!
+//! The password is also how a person says yes to what the chancellor is about
+//! to do. The porter says what that is, in words of his own. So the shell can
+//! ask for it, but nobody can agree to it without a person.
+//!
 //! What is typed before he asks for a password isn't taken for one, and isn't
 //! handed on either. In a password Caps Lock doesn't count, as nobody can see
 //! that it is on.
@@ -13,23 +17,26 @@
 //! The Keep seeds his capability table at boot:
 //!   handle 0  an I/O Writ for the PS/2 keyboard ports
 //!   handle 1  a Console Writ, for the screen
-//!   handle 2  listen: the shell asks for keys, and for what takes a password
+//!   handle 2  listen: the shell asks for keys, and for what takes a password,
+//!             and the chancellor asks whether a person agrees
 //!   handle 3  ask the Vault, as the one who may open and lock it
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
+use chancery::Request;
 use core::fmt::{Display, Write};
 use crypto::wipe;
+use seal::Fingerprint;
 use user::abi::console::{
     BACKSPACE, COLOR, CREST, DARK_GRAY, GOLD, LIGHT_GRAY, LIGHT_GREEN, LIGHT_RED, LOADING, WHITE,
 };
 use user::console::Console;
 use user::files::{self, Error, Files, SpareKey};
-use user::porter::{KEY, Wish, write_key};
+use user::porter::{Wish, write_key};
 use user::ps2::{Key, Keyboard};
-use user::{Error as Refusal, TICKS_PER_SECOND};
+use user::{Error as Refusal, TICKS_PER_SECOND, abi::badge};
 use vault::{MAX_PASSWORD, MIN_PASSWORD};
 
 const KEYBOARD: u64 = 0;
@@ -57,10 +64,16 @@ fn main(_: u64) -> ! {
         user::without_a_trace(|| porter.open_the_vault());
     }
 
+    let mut question = [0; Request::MAX];
     loop {
-        let mut wish = [0; 1];
-        if !porter.hand_on_keys(&mut wish) {
-            user::without_a_trace(|| porter.grant(Wish::from_byte(wish[0])));
+        let heard = user::listen(ASKED, &mut question, 1);
+        porter.watch_the_keys();
+        match heard {
+            Ok((who, length)) => porter.serve(who, &question[..length]),
+            Err(Some(Refusal::TimedOut)) => {}
+            Err(_) => {
+                let _ = user::sleep(1);
+            }
         }
     }
 }
@@ -118,23 +131,25 @@ impl Porter {
         Some(key)
     }
 
-    /// Hand the next key on to whoever asks for it. Returns false if they
-    /// asked for something else.
-    fn hand_on_keys(&mut self, wish: &mut [u8; 1]) -> bool {
-        let heard = user::listen(ASKED, wish, 1);
-        self.watch_the_keys();
-        match heard {
-            Ok(_) if wish[0] != Wish::Key as u8 => return false,
-            Ok(_) => {
-                let key = self.next_typed().map(write_key);
-                let _ = user::answer(key.as_ref().map_or(&[], <[u8; KEY]>::as_slice));
+    /// Do what the program with this badge asked for, if that is any of its
+    /// business.
+    fn serve(&mut self, who: u64, question: &[u8]) {
+        match who {
+            badge::SHELL => match Wish::read(question) {
+                Some(Wish::Key) => {
+                    let key = self.next_typed().map(write_key);
+                    let _ = user::answer(key.as_ref().map_or(&[], |key| key));
+                }
+                Some(wish) => user::without_a_trace(|| self.grant(wish)),
+                None => drop(user::answer(&[])),
+            },
+            badge::CHANCELLOR => {
+                let agreed = Request::read(question)
+                    .is_some_and(|request| user::without_a_trace(|| self.confirm(&request)));
+                let _ = user::answer(if agreed { &[1] } else { &[] });
             }
-            Err(Some(Refusal::TimedOut)) => {}
-            Err(_) => {
-                let _ = user::sleep(1);
-            }
+            _ => drop(user::answer(&[])),
         }
-        true
     }
 
     /// Drop all that was typed until now.
@@ -269,14 +284,14 @@ impl Porter {
     }
 
     /// Do what the shell asked for.
-    fn grant(&mut self, wish: Option<Wish>) {
-        if wish == Some(Wish::Screen) {
+    fn grant(&mut self, wish: Wish) {
+        if wish == Wish::Screen {
             let _ = user::answer(&[]);
             return;
         }
         self.start_afresh();
         let result = match wish {
-            Some(Wish::Lock) => match lock() {
+            Wish::Lock => match lock() {
                 Ok(()) => {
                     // So that the shell can go too, with all that it knows.
                     let _ = user::answer(&[1]);
@@ -284,15 +299,38 @@ impl Porter {
                 }
                 Err(why) => Err(why),
             },
-            Some(Wish::Format) => self.format(),
-            Some(Wish::Password) => self.change_the_password(),
-            Some(Wish::Spare) => self.change_the_spare_key(),
-            _ => Ok(()),
+            Wish::Format => self.format(),
+            Wish::Password => self.change_the_password(),
+            Wish::Spare => self.change_the_spare_key(),
+            Wish::Key | Wish::Screen => Ok(()),
         };
         if let Err(why) = result {
             trouble(why);
         }
         let _ = user::answer(&[]);
+    }
+
+    /// Say what the chancellor is about to do, and ask for the password.
+    /// Returns whether it was right.
+    fn confirm(&mut self, request: &Request) -> bool {
+        self.start_afresh();
+        explain(request);
+        // A typing error is no reason to start over.
+        for _ in 0..3 {
+            let Some(password) = self.ask_for("Password:  ") else {
+                return false;
+            };
+            SCREEN.colored(DARK_GRAY, "Checking...\n");
+            match VAULT.recognize(password.bytes()) {
+                Ok(()) => return true,
+                Err(Error::WrongPassword) => trouble(Error::WrongPassword),
+                Err(why) => {
+                    trouble(why);
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     fn format(&mut self) -> Result<(), Error> {
@@ -360,6 +398,56 @@ impl Porter {
         self.start_afresh();
         while self.next_key() != Key::Enter {}
         SCREEN.clear();
+    }
+}
+
+/// Say what a person is about to agree to.
+fn explain(request: &Request) {
+    SCREEN.color(LIGHT_GRAY);
+    match request {
+        Request::Table {
+            with,
+            summary,
+            code,
+        } => {
+            let _ = writeln!(
+                { SCREEN },
+                "\nA Round Table to share with {with}:\n{summary}"
+            );
+            SCREEN.color(WHITE);
+            let _ = writeln!({ SCREEN }, "\n    {}\n", Fingerprint(*code));
+            SCREEN.color(LIGHT_GRAY);
+            let _ = writeln!(
+                { SCREEN },
+                "On {with}, 'table' and this Rook's name show a code too. If it is the same,\n\
+                 type the password. If not, somebody is in between the two: Ctrl-C stops."
+            );
+        }
+        Request::Seal {
+            program,
+            release,
+            hash,
+        } => {
+            let _ = writeln!(
+                { SCREEN },
+                "\nThis approves release {release} of the {program}, as it came with this Rook,\n\
+                 for every Rook that goes by the same Round Table. Ctrl-C stops."
+            );
+            SCREEN.color(DARK_GRAY);
+            let _ = writeln!({ SCREEN }, "Its image is {}", Fingerprint(*hash));
+        }
+        Request::Leave { seated } => {
+            let seat = if *seated {
+                ", and gives up its seat there for good"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                { SCREEN },
+                "\nThis Rook leaves its Round Table{seat}.\n\
+                 Without one it gets no updates from its allies. Ctrl-C stops."
+            );
+        }
     }
 }
 

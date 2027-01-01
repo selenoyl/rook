@@ -18,7 +18,8 @@
 //! Table itself is versioned, so an old Table can't be replayed to re-admit
 //! a retired seat. Changing the Table needs the *current* Table's approval.
 //!
-//! [`package`] is how a sealed image travels.
+//! [`package`] is how a sealed image travels, and a [`Fingerprint`] is how
+//! people compare a Table or an image on two screens.
 //!
 //! This builds only on `crypto`, holds no secrets itself, and — like the
 //! crypto beneath it — has not been audited.
@@ -36,6 +37,8 @@ pub mod package;
 const ED_PUB: usize = 32;
 const ED_SIG: usize = 64;
 const SLHDSA_PUB: usize = 32;
+/// A seat's public half, as bytes.
+pub const SEAT_LEN: usize = ED_PUB + SLHDSA_PUB;
 
 /// The most seats a Round Table may hold. Two is the doc's starting Table;
 /// it grows from there, and this bounds the fixed storage.
@@ -48,6 +51,12 @@ pub const PROGRAM_LEN: usize = 16;
 const APPROVAL_LABEL: &[u8] = b"rook-great-seal-v2";
 /// Domain-separation label over a Round Table's canonical bytes.
 const TABLE_LABEL: &[u8] = b"rook-round-table-v1";
+/// How a Round Table starts, in a file or a message.
+const TABLE_MAGIC: &[u8; 8] = b"ROOKTBL1";
+/// version u64 ‖ threshold u8 ‖ seat count u8 ‖ the seats
+const TABLE_BODY: usize = 8 + 1 + 1 + MAX_SEATS * SEAT_LEN;
+/// The longest one, as bytes.
+pub const MAX_TABLE: usize = TABLE_MAGIC.len() + TABLE_BODY;
 /// Label expanding a seat secret into its three SLH-DSA seeds.
 const SEAT_SLHDSA_LABEL: u8 = 1;
 
@@ -124,15 +133,15 @@ impl core::fmt::Display for SealError {
             SealError::Rollback => "it is older than what already ran here",
             SealError::WrongTable => "another Round Table sealed it",
             SealError::Expired => "its seal has expired",
-            SealError::NotEnoughSeats => "too few of the Round Table signed it",
-            SealError::BadSeat => "a seat that doesn't exist signed it",
+            SealError::NotEnoughSeats => "too few of this Rook's Round Table signed it",
+            SealError::BadSeat => "a seat that isn't at this Rook's Round Table signed it",
             SealError::MalformedTable => "the Round Table is malformed",
         })
     }
 }
 
 /// One seat's public half: an Ed25519 key and an SLH-DSA key.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Seat {
     pub ed_public: [u8; ED_PUB],
     pub slhdsa_public: [u8; SLHDSA_PUB],
@@ -143,6 +152,28 @@ impl Seat {
         ed_public: [0; ED_PUB],
         slhdsa_public: [0; SLHDSA_PUB],
     };
+
+    pub fn bytes(&self) -> [u8; SEAT_LEN] {
+        let mut bytes = [0; SEAT_LEN];
+        let (ed, slhdsa) = bytes.split_at_mut(ED_PUB);
+        ed.copy_from_slice(&self.ed_public);
+        slhdsa.copy_from_slice(&self.slhdsa_public);
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; SEAT_LEN]) -> Option<Seat> {
+        let (ed, slhdsa) = bytes.split_first_chunk()?;
+        Some(Seat {
+            ed_public: *ed,
+            slhdsa_public: slhdsa.try_into().ok()?,
+        })
+    }
+
+    /// Whether the two have a key in common. Then one signature could count
+    /// for both.
+    fn is_like(&self, other: &Seat) -> bool {
+        self.ed_public == other.ed_public || self.slhdsa_public == other.slhdsa_public
+    }
 }
 
 /// A seat's secret keys, used only on the seat's own (offline) device to
@@ -211,7 +242,7 @@ pub struct Approval<'a> {
 }
 
 /// The Round Table: the policy that says who may approve and how many must.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RoundTable {
     version: u64,
     threshold: u8,
@@ -221,9 +252,9 @@ pub struct RoundTable {
 
 impl RoundTable {
     /// Build a Table from its seats and threshold. Returns `None` unless it
-    /// is well-formed: at least two seats, and a threshold that is at least
-    /// one but strictly below the seat count (the doc's rule, so a missing
-    /// backup seat can never lock everyone out).
+    /// is well-formed: at least two seats, all of them different, and a
+    /// threshold that is at least one but strictly below the seat count (the
+    /// doc's rule, so a missing backup seat can never lock everyone out).
     pub fn new(version: u64, threshold: u8, seats: &[Seat]) -> Option<RoundTable> {
         let count = seats.len();
         if !(2..=MAX_SEATS).contains(&count) {
@@ -231,6 +262,13 @@ impl RoundTable {
         }
         if threshold == 0 || usize::from(threshold) >= count {
             return None;
+        }
+        let mut rest = seats;
+        while let Some((seat, others)) = rest.split_first() {
+            if others.iter().any(|other| seat.is_like(other)) {
+                return None;
+            }
+            rest = others;
         }
         let mut stored = [Seat::ZERO; MAX_SEATS];
         stored[..count].copy_from_slice(seats);
@@ -252,6 +290,76 @@ impl RoundTable {
 
     pub fn seats(&self) -> &[Seat] {
         &self.seats[..self.count]
+    }
+
+    /// The Table that two machines start out with: a seat for each, and one
+    /// of them is enough to approve. It comes out the same on both.
+    pub fn of_two(one: Seat, other: Seat) -> Option<RoundTable> {
+        RoundTable::new(1, 1, &[one.min(other), one.max(other)])
+    }
+
+    /// Write it into `out`, after `start`. Returns how long that is, or None
+    /// if it doesn't fit.
+    fn write_after(&self, start: &[u8], out: &mut [u8]) -> Option<usize> {
+        let mut room = &mut *out;
+        let mut put = |bytes: &[u8]| {
+            let (now, later) = core::mem::take(&mut room).split_at_mut_checked(bytes.len())?;
+            now.copy_from_slice(bytes);
+            room = later;
+            Some(())
+        };
+        put(start)?;
+        put(&self.version.to_le_bytes())?;
+        put(&[self.threshold, self.count as u8])?;
+        for seat in self.seats() {
+            put(&seat.bytes())?;
+        }
+        let left = room.len();
+        Some(out.len() - left)
+    }
+
+    /// Write it into `out`, for a file or a message: magic "ROOKTBL1" ‖
+    /// version u64 ‖ threshold u8 ‖ seat count u8 ‖ for each seat its Ed25519
+    /// key [32] and its SLH-DSA key [32]. Returns its length, which is at most
+    /// `MAX_TABLE`.
+    pub fn write(&self, out: &mut [u8]) -> Option<usize> {
+        self.write_after(TABLE_MAGIC, out)
+    }
+
+    /// Read what `write` wrote. None if it is anything else.
+    pub fn read(bytes: &[u8]) -> Option<RoundTable> {
+        let mut rest = bytes;
+        if package::take(&mut rest)? != *TABLE_MAGIC {
+            return None;
+        }
+        let version = u64::from_le_bytes(package::take(&mut rest)?);
+        let [threshold, count] = package::take(&mut rest)?;
+        let mut seats = [Seat::ZERO; MAX_SEATS];
+        let seats = seats.get_mut(..count.into())?;
+        for seat in seats.iter_mut() {
+            *seat = Seat::from_bytes(&package::take(&mut rest)?)?;
+        }
+        rest.is_empty().then_some(())?;
+        RoundTable::new(version, threshold, seats)
+    }
+}
+
+/// A hash as people compare it, on two screens or with what they were told:
+/// 24 letters and digits in groups of four, which is 120 of its bits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Fingerprint(pub [u8; 32]);
+
+impl core::fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        /// Crockford's base 32: no i, l, o or u.
+        const LETTERS: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+        for (at, byte) in self.0.iter().take(24).enumerate() {
+            if at > 0 && at % 4 == 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{}", char::from(LETTERS[usize::from(byte & 31)]))?;
+        }
+        Ok(())
     }
 }
 
@@ -293,24 +401,9 @@ pub fn image_hash(image: &[u8]) -> [u8; 32] {
 
 /// The canonical hash of a Round Table, as a Table-change approval signs.
 pub fn table_hash(t: &RoundTable) -> [u8; 32] {
-    const MAX: usize = TABLE_LABEL.len() + 8 + 1 + 1 + MAX_SEATS * (ED_PUB + SLHDSA_PUB);
-    let mut buf = [0u8; MAX];
-    let mut at = 0;
-    buf[at..at + TABLE_LABEL.len()].copy_from_slice(TABLE_LABEL);
-    at += TABLE_LABEL.len();
-    buf[at..at + 8].copy_from_slice(&t.version.to_le_bytes());
-    at += 8;
-    buf[at] = t.threshold;
-    at += 1;
-    buf[at] = t.count as u8;
-    at += 1;
-    for seat in t.seats() {
-        buf[at..at + ED_PUB].copy_from_slice(&seat.ed_public);
-        at += ED_PUB;
-        buf[at..at + SLHDSA_PUB].copy_from_slice(&seat.slhdsa_public);
-        at += SLHDSA_PUB;
-    }
-    sha3_256(&buf[..at])
+    let mut buf = [0u8; TABLE_LABEL.len() + TABLE_BODY];
+    let length = t.write_after(TABLE_LABEL, &mut buf).unwrap_or(buf.len());
+    sha3_256(&buf[..length])
 }
 
 /// Verify one seat's hybrid signature over a manifest: both the Ed25519 and

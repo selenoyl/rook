@@ -10,6 +10,7 @@ needs Pillow, and --only runs just one part. What a Rook is here, and how its sc
 machine.py.
 """
 import argparse
+import hashlib
 import os
 import re
 import sys
@@ -24,6 +25,9 @@ from machine import (BLOCK, DATA, FIRST_BLOCK, KNOWN_KEY, LOCK_TIMEOUT, NEXT, PA
 MORE = "-- any key for more, q to stop --"
 # What the porter says when a password doesn't open the Vault.
 WRONG, WRONG_AGAIN = "That is not the password.", "That is not the password. The spare key works here too."
+
+# In the file of a Round Table, where its seats start, and how long each is: see seal/src/lib.rs.
+TABLE_START, SEAT = 18, 64
 
 # What a spare key looks like.
 SPARE = r"([0-9A-HJKMNP-TV-Z]{5}-?){5}"
@@ -56,11 +60,11 @@ def commands(bench):
         ("Shift types capitals", "echo Hello Rook\n", "Hello Rook"),
         ("crypto checks out", "crypto\n", "match their vectors"),
         ("a Drawbridge handshake runs", "drawbridge\n", "agreed on a key"),
-        ("a Great Seal verifies, and only for its image", "seal\n", "and for no other"),
         ("uptime counts", "uptime\n", "0h 00m"),
         ("Michael says who stands watch", "angels\n", "  shell       console     standing"),
         ("without a disk there are no files, and the shell says so", "files\n", "there is no disk"),
         ("nor is there anything to lock", "lock\n", "there is no disk"),
+        ("nor a Round Table, so nothing can be sealed", "seal\n", "there is no disk"),
         ("without a network card there are no allies either", "castle tower\n", "there is no network card"),
         ("nor updates", "update\n", "there is no network card"),
         ("an unknown command is named", "siege\n", "no such command: siege"),
@@ -316,7 +320,47 @@ def updates(bench):
         f.write(package)
     bench.make_vault(f"releases/shell={forged}")
     m, up = bench.boot()
-    yield "one that doesn't have the Round Table's seal isn't started", up and m.ask("about\n", f"Rook {RELEASE}")
+    yield "one that isn't what the Round Table sealed isn't started", up and m.ask("about\n", f"Rook {RELEASE}")
+
+
+def sealing(bench):
+    """A Rook that has a seat at a Round Table approves its own release. How two of them
+    get there is in the network test. This Table is the one to practice with, from
+    seal/examples/great_seal.rs, where one seat is enough."""
+    table, secret = os.path.join(UPDATES, "quick-table"), hashlib.sha3_256(b"practice seat 0").digest()
+    seat = open(table, "rb").read()[TABLE_START:][:SEAT]
+    for name, contents in ("secret", secret), ("seat", b"ROOKSEAT" + seat + b"tower".ljust(32, b"\0")):
+        with open(os.path.join(bench.work, name), "wb") as f:
+            f.write(contents)
+    bench.make_vault(f"table/table={table}", f"table/seat={bench.work}/seat", f"seat/seat={bench.work}/secret")
+    m, up = bench.boot()
+    yield "a Rook says which Round Table it goes by", up and m.ask(
+        "table\n", "3 seats, and one of them is this Rook's. Any of them can approve an update.")
+
+    def asks_first(command, what):
+        m.type(f"clear\n{command}\n")
+        return m.wait_for(lambda lines: shows(what)(lines) and last_line(lines) == "Password:")
+
+    what = f"This approves release {RELEASE} of the shell"
+    yield "seal says what it is about to approve, and asks for the password", asks_first("seal", what)
+    m.type("open barley\n")
+    yield "which has to be the right one", m.wait_for(
+        lambda lines: shows("that is not the password")(lines) and last_line(lines) == "Password:", LOCK_TIMEOUT)
+    m.press("ctrl-c")
+    yield "without it nothing is sealed", m.wait_for(answers("Nothing has changed."))
+    again = asks_first("seal", what)
+    m.type(PASSWORD + "\n")
+    yield "with it the release is", again and m.wait_for(answers("the release is sealed"), LOCK_TIMEOUT)
+    m.type("clear\nlock\n")
+    yield "once it is locked, nothing remembers the secret of its seat", m.wait_below_the_crest("Password") and wait_until(
+        lambda: not m.holds(*parts_of(secret)), 5)
+    m.type(PASSWORD + "\n")
+    open_again = m.wait_for(only_a_prompt, LOCK_TIMEOUT)
+    yield "leave asks for the password too", open_again and asks_first("leave", "gives up its seat there for good")
+    m.type(PASSWORD + "\n")
+    yield "and then there is no Round Table any more, and no seat", m.wait_for(
+        answers("this Rook has no Round Table any more"), LOCK_TIMEOUT) and m.ask(
+        "table\n", "no Round Table yet") and m.ask("seal\n", "there is no Round Table here yet")
 
 
 def silent_update(bench):
@@ -339,7 +383,7 @@ def main():
     args = parser.parse_args()
     if args.text and args.image.endswith(".iso"):
         parser.error("--text is for a kernel; an .iso picks its own mode")
-    parts = [commands, files, password, updates, silent_update, typing, other_disks, tampering]
+    parts = [commands, files, password, sealing, updates, silent_update, typing, other_disks, tampering]
     passed = run([part for part in parts if part.__name__ in (args.only or [part.__name__])], partial(Bench, args))
     if passed is None:
         sys.exit(1)

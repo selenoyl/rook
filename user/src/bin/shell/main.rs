@@ -17,6 +17,7 @@
 //!   handle 3  ask the Vault
 //!   handle 4  ask Raphael
 //!   handle 5  ask Gabriel
+//!   handle 6  ask the chancellor
 
 #![no_std]
 #![no_main]
@@ -25,12 +26,11 @@
 use core::fmt::{Arguments, Write};
 use files::Pager;
 use line::{History, read_line};
-use seal::{Approval, Kind, Manifest, RoundTable, SeatKeys, image_hash, verify_image};
 use user::TICKS_PER_SECOND;
 use user::abi::console::{
     DARK_GRAY, GOLD, GOLD_DARK, LIGHT_GRAY, LIGHT_GREEN, LIGHT_RED, LOADING, WHITE,
 };
-use user::abi::{INTERFACE, RELEASE, arg, exit};
+use user::abi::{RELEASE, arg, exit};
 use user::angels::{self, MAX_LIST, State};
 use user::console::Console;
 use user::porter::{Porter, Wish};
@@ -50,6 +50,7 @@ macro_rules! say {
 mod allies;
 mod files;
 mod line;
+mod table;
 
 user::program!(main);
 
@@ -97,7 +98,7 @@ fn greet(arg: u64) {
     files::greet();
 }
 
-const COMMANDS: [(&str, &str); 24] = [
+const COMMANDS: [(&str, &str); 26] = [
     ("help", "this list"),
     ("about", "what Rook is"),
     ("angels", "who stands watch"),
@@ -113,13 +114,18 @@ const COMMANDS: [(&str, &str); 24] = [
     ("allies", "list the Rooks this one trusts"),
     ("castle NAME", "make another Rook on the network an ally"),
     ("forget NAME", "forget an ally"),
+    (
+        "table NAME",
+        "share a Round Table with an ally: it approves updates",
+    ),
+    ("seal", "approve this Rook's release for the others"),
     ("update", "get a newer release from an ally"),
+    ("leave", "leave the Round Table"),
     (
         "crypto",
         "check the cryptography against its official vectors",
     ),
     ("drawbridge", "run a post-quantum handshake"),
-    ("seal", "have a Round Table seal an update, and check it"),
     ("rand", "draw random bytes from the Keep"),
     ("uptime", "how long the Keep has stood"),
     ("echo TEXT", "print TEXT back"),
@@ -152,6 +158,10 @@ fn run(line: &str) {
         "allies" => allies::list(),
         "castle" => allies::castle(rest),
         "forget" => allies::forget(rest),
+        "table" if rest.is_empty() => table::show(),
+        "table" => table::share(rest),
+        "seal" => table::seal(),
+        "leave" => table::leave(),
         "update" => allies::update(),
         "crypto" => {
             SCREEN.colored(DARK_GRAY, "checking...\n");
@@ -167,7 +177,6 @@ fn run(line: &str) {
             drawbridge::self_test(),
             format_args!("both ends proved who they are and agreed on a key"),
         ),
-        "seal" => seal_demo(),
         "rand" => rand_demo(),
         "uptime" => uptime(),
         "echo" => {
@@ -235,9 +244,9 @@ fn about() {
         "Rook is an operating system written from scratch in Rust, security first.\n\
          The Keep, its kernel, stays small; drivers, storage and this shell are\n\
          ordinary programs that can do only what the Keep gave them a Writ for.\n\
-         This shell holds six: the screen, and word with the porter, the Vault,\n\
-         Michael, Raphael and Gabriel. Passwords are the porter's business, and\n\
-         it never sees one."
+         This shell holds seven: the screen, and word with the porter, the Vault,\n\
+         the chancellor, Michael, Raphael and Gabriel. Passwords are the porter's\n\
+         business, and it never sees one."
     );
     SCREEN.colored(
         DARK_GRAY,
@@ -269,37 +278,6 @@ fn angel_list() {
             n => say!(", after {n} falls"),
         }
     }
-}
-
-/// Have one seat of a throwaway Round Table sign a manifest, and verify the
-/// Great Seal: the check Raphael makes before an update.
-fn seal_demo() {
-    SCREEN.colored(DARK_GRAY, "signing...\n");
-    let one = SeatKeys::from_secret(&[0xc1; 32]);
-    let two = SeatKeys::from_secret(&[0xc2; 32]);
-    let Some(table) = RoundTable::new(1, 1, &[one.public(), two.public()]) else {
-        return verdict(false, format_args!(""));
-    };
-    let Some(demo) = Kind::image("demo", INTERFACE) else {
-        return verdict(false, format_args!(""));
-    };
-    let hash = image_hash(b"rook console demo image");
-    let manifest = Manifest {
-        kind: demo,
-        payload_hash: hash,
-        version: 1,
-        table_version: 1,
-        expiry: u64::MAX,
-    };
-    let sig = one.approve(&manifest);
-    let approvals = [Approval { seat: 0, sig: &sig }];
-    let other = image_hash(b"some other image");
-    let now = user::now();
-    verdict(
-        verify_image(&table, &manifest, demo, &hash, &approvals, now, 0).is_ok()
-            && verify_image(&table, &manifest, demo, &other, &approvals, now, 0).is_err(),
-        format_args!("the seal holds for its image, and for no other"),
-    );
 }
 
 /// Show sixteen random bytes from the Keep's CSPRNG.

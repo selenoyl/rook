@@ -1,19 +1,22 @@
 //! What allies ask each other: which release of a program the other one has,
-//! and then for the release itself, part by part.
+//! then for the release itself, part by part, and which Round Table it goes by.
 //!
 //! An ally is believed in nothing. Whoever asks gets a package that carries
 //! the Round Table's seal, and it is up to them to check it (see `remedy`).
 //! So a release can pass through any number of hands.
 //!
-//! A question is `version u8 ‖ kind u8 ‖ program [32]`, and then
-//! - for an offer: interface u32;
-//! - for a part: release u64 ‖ offset u64 ‖ length u16.
+//! A question is `version u8 ‖ kind u8`, and then
+//! - for an offer: program [32] ‖ interface u32;
+//! - for a part: program [32] ‖ release u64 ‖ offset u64 ‖ length u16;
+//! - for the Table: nothing.
 //!
 //! An offer is answered with the release and the length of its package, two
-//! u64, and a part with its bytes. No bytes at all mean that there is none,
-//! or that the question made no sense.
+//! u64, a part with its bytes, and the Table with a [`Reply`]. No bytes at all
+//! mean that there is none, or that the question made no sense.
+//!
+//! [`Reply`]: crate::table::Reply
 
-use crate::Host;
+use crate::table;
 use abi::Release;
 use gatehouse::{Reader, Writer};
 use seal::Kind;
@@ -36,6 +39,9 @@ pub enum Question {
         offset: u64,
         length: u16,
     },
+    /// Which Round Table do you go by? If you have none, do you want to found
+    /// one with me?
+    Table,
 }
 
 /// The longest question.
@@ -62,6 +68,7 @@ impl Question {
                 out.put(&offset.to_le_bytes())?;
                 out.put(&length.to_le_bytes())?;
             }
+            Question::Table => out.put(&[VERSION, 3])?,
         }
         Some(out.used())
     }
@@ -69,18 +76,19 @@ impl Question {
     pub fn read(question: &[u8]) -> Option<Question> {
         let mut from = Reader(question);
         let (version, kind) = (from.u8()?, from.u8()?);
-        let program = Name::from_padded(from.array()?)?;
+        let program = |from: &mut Reader| Name::from_padded(from.array()?);
         let question = match (version, kind) {
             (VERSION, 1) => Question::Offer {
-                program,
+                program: program(&mut from)?,
                 interface: from.u32()?,
             },
             (VERSION, 2) => Question::Part {
-                program,
+                program: program(&mut from)?,
                 release: Release(from.u64()?),
                 offset: from.u64()?,
                 length: from.u16()?,
             },
+            (VERSION, 3) => Question::Table,
             _ => return None,
         };
         from.end()?;
@@ -108,21 +116,12 @@ impl Offer {
     }
 }
 
-/// Where a package is.
-#[derive(Clone, Copy)]
-enum Place {
-    /// It came with the boot image.
-    BootImage,
-    /// This machine has accepted it, and it works here.
-    Vault(Found),
-}
-
 /// A package this machine can pass on.
 #[derive(Clone, Copy)]
 struct Package {
     program: Name,
     offer: Offer,
-    place: Place,
+    file: Found,
 }
 
 /// What this machine has to offer.
@@ -133,23 +132,22 @@ pub(crate) struct Shelf {
 }
 
 impl Shelf {
-    /// Answer an ally. Returns the answer's length.
+    /// Answer the ally by this name. Returns the answer's length.
     pub fn answer(
         &mut self,
+        ally: &Name,
         question: &[u8],
         files: &Client<impl Ask>,
-        host: &impl Host,
         room: &mut [u8],
     ) -> usize {
         let answer = match Question::read(question) {
-            Some(Question::Offer { program, interface }) => {
-                newest(files, host, &program, interface).and_then(|offer| {
+            Some(Question::Offer { program, interface }) => newest(files, &program, interface)
+                .and_then(|offer| {
                     let mut out = Writer::new(room);
                     out.put(&offer.release.0.to_le_bytes())?;
                     out.put(&offer.length.to_le_bytes())?;
                     Some(out.used())
-                })
-            }
+                }),
             Some(Question::Part {
                 program,
                 release,
@@ -157,7 +155,8 @@ impl Shelf {
                 length,
             }) => room
                 .get_mut(..length.into())
-                .and_then(|room| self.part(files, host, &program, release, offset, room)),
+                .and_then(|room| self.part(files, &program, release, offset, room)),
+            Some(Question::Table) => table::tell(files, ally).and_then(|it| it.write(room)),
             None => None,
         };
         answer.unwrap_or(0)
@@ -166,7 +165,6 @@ impl Shelf {
     fn part(
         &mut self,
         files: &Client<impl Ask>,
-        host: &impl Host,
         program: &Name,
         release: Release,
         offset: u64,
@@ -174,16 +172,13 @@ impl Shelf {
     ) -> Option<usize> {
         let is_it = |p: &Package| p.program == *program && p.offer.release == release;
         if !self.open.as_ref().is_some_and(is_it) {
-            self.open = packages(files, host, program)
+            self.open = packages(files, program)
                 .into_iter()
                 .flatten()
                 .find(|(package, _)| is_it(package))
                 .map(|(package, _)| package);
         }
-        let got = match self.open?.place {
-            Place::BootImage => Ok(host.built_in(offset, room)),
-            Place::Vault(file) => files.read(&file, offset, room),
-        };
+        let got = files.read(&self.open?.file, offset, room);
         if got.is_err() {
             // It was replaced, or the disk failed. Look again the next time.
             self.open = None;
@@ -194,13 +189,8 @@ impl Shelf {
 
 /// The newest release of a program that is here, for a Keep with this
 /// interface.
-fn newest(
-    files: &Client<impl Ask>,
-    host: &impl Host,
-    program: &Name,
-    interface: u32,
-) -> Option<Offer> {
-    packages(files, host, program)
+fn newest(files: &Client<impl Ask>, program: &Name, interface: u32) -> Option<Offer> {
+    packages(files, program)
         .into_iter()
         .flatten()
         .filter(|(_, built_for)| *built_for == interface)
@@ -209,18 +199,22 @@ fn newest(
 }
 
 /// The packages of a program, each with the interface it was built for: the
-/// one that came with the boot image, and the one in the Vault.
-fn packages(
-    files: &Client<impl Ask>,
-    host: &impl Host,
-    program: &Name,
-) -> [Option<(Package, u32)>; 2] {
-    let package = |header: &[u8], place| {
-        let header = Header::read(header)?;
+/// one that this machine got from an ally, and the one that it has sealed.
+fn packages(files: &Client<impl Ask>, program: &Name) -> [Option<(Package, u32)>; 2] {
+    let package = |area| {
+        let read = || -> Result<_, Error> {
+            let file = files.find(area, program)?;
+            let mut header = [0; HEADER_LEN];
+            files.read(&file, 0, &mut header)?;
+            Ok((file, header))
+        };
+        let (file, header) = read().ok()?;
+        let header = Header::read(&header)?;
         let Kind::Image { interface, .. } = header.manifest.kind else {
             return None;
         };
-        if Kind::image(program.as_str(), interface) != Some(header.manifest.kind) {
+        let kind = Kind::image(program.as_str(), interface)?;
+        if header.manifest.kind != kind || header.package_len() != file.length {
             return None;
         }
         let offer = Offer {
@@ -230,20 +224,9 @@ fn packages(
         let package = Package {
             program: *program,
             offer,
-            place,
+            file,
         };
         Some((package, interface))
     };
-    let mut header = [0; HEADER_LEN];
-    let got = host.built_in(0, &mut header);
-    let built_in = package(header.get(..got).unwrap_or_default(), Place::BootImage);
-    let mut in_vault = || -> Result<_, Error> {
-        let file = files.find(Area::Releases, program)?;
-        let got = files.read(&file, 0, &mut header)?;
-        Ok(package(
-            header.get(..got).unwrap_or_default(),
-            Place::Vault(file),
-        ))
-    };
-    [built_in, in_vault().ok().flatten()]
+    [Area::Releases, Area::Table].map(package)
 }

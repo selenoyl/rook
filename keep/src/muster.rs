@@ -14,15 +14,17 @@ use crate::sched::{self, Writ};
 use crate::{fail_closed, programs};
 
 /// Where each service listens: the angels, and the other side of the
-/// self-check's messages. The shell asks them all, Raphael asks Gabriel and
-/// the Vault, and Gabriel and the porter ask the Vault. So nobody ever waits
-/// for someone who waits for them.
+/// self-check's messages. The shell asks them all, the chancellor asks the
+/// porter, Gabriel and the Vault, Raphael asks Gabriel and the Vault, and
+/// Gabriel and the porter ask the Vault. So nobody ever waits for someone who
+/// waits for them.
 const MICHAEL_EP: usize = 0;
 const VAULT_EP: usize = 1;
 const PEER_EP: usize = 2;
 const RAPHAEL_EP: usize = 3;
 const GABRIEL_EP: usize = 4;
 const PORTER_EP: usize = 5;
+const CHANCELLOR_EP: usize = 6;
 
 /// Michael's handles: where he listens, and then a Restart Writ for each
 /// angel on his roster (`ROSTER` in user/src/angels.rs).
@@ -33,8 +35,9 @@ const VAULT_POST: usize = 1;
 const RAPHAEL_POST: usize = 2;
 const GABRIEL_POST: usize = 3;
 const PORTER_POST: usize = 4;
-const SHELL_POST: usize = 5;
-const CHECK_POST: usize = 6;
+const CHANCELLOR_POST: usize = 5;
+const SHELL_POST: usize = 6;
+const CHECK_POST: usize = 7;
 
 /// The primary ATA bus, for the Vault.
 const DISK_PORTS: Writ = Writ::Io {
@@ -113,8 +116,8 @@ pub fn muster(boot: &BootInfo, frames: &mut Frames) -> Watch {
 
     // What a person meets: the porter, who sees what they type and asks for
     // the password, and the shell, with the Vault for its files, Gabriel for
-    // the network, and Raphael to pick the version it runs. Michael is there
-    // if one falls.
+    // the network, the chancellor for the Round Table, and Raphael to pick the
+    // version it runs. Michael is there if one falls.
     if boot.has_word("shell") {
         let ask = |endpoint| Writ::Ask {
             endpoint,
@@ -127,6 +130,7 @@ pub fn muster(boot: &BootInfo, frames: &mut Frames) -> Watch {
             ask(VAULT_EP),
             ask(RAPHAEL_EP),
             ask(GABRIEL_EP),
+            ask(CHANCELLOR_EP),
         ];
         let shell = hall.hold("shell", programs::SHELL, 0, &writs);
         watch_over(SHELL_POST, shell);
@@ -142,6 +146,21 @@ pub fn muster(boot: &BootInfo, frames: &mut Frames) -> Watch {
         ];
         let porter = hall.stand("porter", programs::PORTER, 0, &writs);
         watch_over(PORTER_POST, porter);
+        let ask = |endpoint| Writ::Ask {
+            endpoint,
+            badge: abi::badge::CHANCELLOR,
+        };
+        let writs = [
+            ask(VAULT_EP),
+            Writ::Listen {
+                endpoint: CHANCELLOR_EP,
+            },
+            ask(PORTER_EP),
+            ask(GABRIEL_EP),
+            Writ::File(programs::SHELL),
+        ];
+        let chancellor = hall.stand("chancellor", programs::CHANCELLOR, 0, &writs);
+        watch_over(CHANCELLOR_POST, chancellor);
         let ask = |endpoint| Writ::Ask {
             endpoint,
             badge: abi::badge::RAPHAEL,
@@ -284,7 +303,6 @@ impl Hall<'_> {
                 endpoint: VAULT_EP,
                 badge: abi::badge::GABRIEL,
             },
-            Writ::File(programs::SHELL_PACKAGE),
         ];
         self.stand("gabriel", programs::GABRIEL, 0, &writs)
     }

@@ -44,6 +44,7 @@
 mod book;
 pub mod castling;
 pub mod service;
+pub mod table;
 pub mod trade;
 pub mod wire;
 
@@ -76,9 +77,6 @@ pub trait Host {
     fn wait(&mut self);
     /// Fresh random bytes.
     fn random(&mut self) -> [u8; 32];
-    /// Read from the package that came with the boot image, from `offset` on.
-    /// Returns how many bytes that was.
-    fn built_in(&self, offset: u64, room: &mut [u8]) -> usize;
     /// Write a line to the log.
     fn log(&self, line: Arguments);
     /// The Vault was locked, so the keys that came from it must not stay in
@@ -462,8 +460,14 @@ impl<A: Ask, H: Host> Messenger<A, H> {
 
     /// Answer what allies have asked, one question from each.
     fn answer_allies(&mut self) {
+        let Some(book) = &self.book else {
+            return;
+        };
         for slot in &mut self.theirs {
             let Some(line) = slot else {
+                continue;
+            };
+            let Some(Some(ally)) = book.allies.get(line.place) else {
                 continue;
             };
             // It may ask on before we know that it has the last answer. Until
@@ -478,7 +482,7 @@ impl<A: Ask, H: Host> Messenger<A, H> {
             let (length, answer) = room.split_at_mut(2);
             let used = self
                 .shelf
-                .answer(question.bytes(), &self.files, &self.host, answer);
+                .answer(&ally.name, question.bytes(), &self.files, answer);
             length.copy_from_slice(&u16::try_from(used).unwrap_or(0).to_le_bytes());
             let whole = room.get(..used.saturating_add(2)).unwrap_or_default();
             for part in whole.chunks(MAX_MSG) {

@@ -7,11 +7,12 @@
 /// The angels Michael watches over, each with the role it declares. The
 /// Keep gives him a Writ for each, in this order; an angel that wasn't
 /// started has none. `check` is only there for the test that heals it.
-pub const ROSTER: [(&str, &str); 6] = [
+pub const ROSTER: [(&str, &str); 7] = [
     ("vault", "storage"),
     ("raphael", "updates"),
     ("gabriel", "network"),
     ("porter", "keyboard"),
+    ("chancellor", "seals"),
     ("shell", "console"),
     ("check", "self-check"),
 ];

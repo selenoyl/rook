@@ -19,6 +19,7 @@ CRATES = [
     "keep/src",
     "user/src",
     "abi/src",
+    "chancery/src",
     "courier/src",
     "net/src",
     "crypto/src",

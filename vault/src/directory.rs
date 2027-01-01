@@ -16,7 +16,7 @@ pub const DATA: usize = BLOCK - TAG;
 /// The most runs of blocks one file may be in.
 const MAX_EXTENTS: usize = 8;
 /// Files that may be arriving at once.
-pub(crate) const MAX_UPLOADS: usize = 4;
+pub(crate) const MAX_UPLOADS: usize = 5;
 
 /// Bytes in an entry, and how many blocks all of them take up.
 const ENTRY: usize = 160;
