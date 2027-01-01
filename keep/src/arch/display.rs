@@ -5,7 +5,8 @@
 //! QEMU's own display adapter. Anything else leaves the VGA text mode.
 
 use super::layout::FRAMEBUFFER_VIRT;
-use super::port::{inl, inw, outl, outw};
+use super::pci;
+use super::port::{inw, outw};
 use crate::bootinfo::Framebuffer;
 use core::ops::Range;
 
@@ -28,10 +29,10 @@ const MODE_ENABLE: u16 = 4;
 /// Turn on the graphics mode of QEMU's display adapter, if that is the one
 /// this machine has.
 pub fn qemu_adapter() -> Option<Framebuffer> {
-    let slot = (0..32).find(|&slot| pci_read(slot, 0) == QEMU_ADAPTER)?;
+    let slot = pci::find(&[QEMU_ADAPTER])?;
     // Its first address register is where its memory is: a 32-bit address,
     // with flags in the low 4 bits.
-    let address = u64::from(pci_read(slot, 0x10) & !0xF);
+    let address = u64::from(pci::read(slot, 0x10) & !0xF);
     if address == 0 || mode_read(MODE_ID) & 0xFFF0 != 0xB0C0 {
         return None;
     }
@@ -48,18 +49,6 @@ pub fn qemu_adapter() -> Option<Framebuffer> {
         pixel_bytes: 4,
         colors: [(16, 8), (8, 8), (0, 8)],
     })
-}
-
-/// Read a register of the device in `slot` of the first PCI bus. All ones
-/// if there is none.
-fn pci_read(slot: u32, register: u32) -> u32 {
-    // SAFETY: 0xCF8 picks a PCI configuration register and 0xCFC reads it.
-    // Reading the ID and address registers, all that is done here, has no
-    // side effects.
-    unsafe {
-        outl(0xCF8, 1 << 31 | slot << 11 | register);
-        inl(0xCFC)
-    }
 }
 
 fn mode_read(register: u16) -> u16 {

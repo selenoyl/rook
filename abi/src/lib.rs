@@ -123,6 +123,34 @@ pub mod call {
     /// CHECK_IN(release): say that this task is up and working, and which
     /// release it is. Whoever watches it can see that.
     pub const CHECK_IN: u64 = 20;
+    /// CARD_RESET(handle): have a network card that moves frames to and from
+    /// memory by itself start over. It is silent until it is given a mode.
+    /// The lists that tell it where in memory to work are the Keep's, and no
+    /// call reaches them. This one and those below need a Card Writ.
+    pub const CARD_RESET: u64 = 21;
+    /// CARD_GET(handle, register): read one of the card's registers (see
+    /// `card`).
+    pub const CARD_GET: u64 = 22;
+    /// CARD_SET(handle, register, value): write to one of them.
+    pub const CARD_SET: u64 = 23;
+    /// CARD_SEND(handle, address, length, filter): have the card send a
+    /// frame or, if `filter` isn't 0, listen by it. Returns 1, or 0 if it
+    /// still has too many to send.
+    pub const CARD_SEND: u64 = 24;
+    /// CARD_RECEIVE(handle, address, size): take the next frame that came in,
+    /// as much of it as fits. What follows the frame's end may be there too.
+    /// Returns how many bytes that is, 0 if none came in.
+    pub const CARD_RECEIVE: u64 = 25;
+}
+
+/// The network card that the `CARD_` calls are for, a DEC 21140.
+pub mod card {
+    /// The longest frame.
+    pub const MAX_FRAME: usize = 1514;
+    // The registers that CARD_GET and CARD_SET reach, by their numbers.
+    pub const STATUS: u64 = 5;
+    pub const MODE: u64 = 6;
+    pub const ROM: u64 = 9;
 }
 
 /// What the text console makes of the bytes PRINT sends it. Printable
@@ -292,4 +320,7 @@ pub mod check {
     pub const CONSOLE: u64 = 4;
     /// The other side of the message checks: listen, and do as asked.
     pub const PEER: u64 = 5;
+    /// Check the calls for the network card that moves frames to and from
+    /// memory by itself, with a Card Writ and nothing else.
+    pub const CARD: u64 = 6;
 }

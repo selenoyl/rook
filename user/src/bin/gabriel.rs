@@ -7,7 +7,7 @@
 //! he can drive, he tells whoever asks just that.
 //!
 //! The Keep seeds his capability table at boot:
-//!   handle 0  an I/O Writ for the network card's ports
+//!   handle 0  the network card: a Card Writ, or an I/O Writ for its ports
 //!   handle 1  listen for questions
 //!   handle 2  ask the Vault, where he keeps the book of allies
 //!   handle 3  read the shell's package, which came with the boot image
@@ -22,6 +22,7 @@ use tidings::{Host, Messenger, without_a_card};
 use user::abi::MAX_MESSAGE;
 use user::files;
 use user::ne2000::Ne2000;
+use user::tulip::Tulip;
 use user::{Error, FOREVER};
 
 const CARD: u64 = 0;
@@ -36,7 +37,11 @@ const ANSWER: usize = MAX_MESSAGE as usize;
 user::program!(main);
 
 fn main(_: u64) -> ! {
-    match Ne2000::open(CARD) {
+    // Only one of them goes with his Writ.
+    let card = Tulip::open(CARD)
+        .map(Card::Tulip)
+        .or_else(|| Ne2000::open(CARD).map(Card::Ne2000));
+    match card {
         Some(card) => stand_watch(card),
         None => {
             let _ = user::log("there is no network card that he can drive");
@@ -45,10 +50,13 @@ fn main(_: u64) -> ! {
     }
 }
 
-fn stand_watch(card: Ne2000) -> ! {
-    let mac = card.mac();
+fn stand_watch(card: Card) -> ! {
+    let (kind, mac) = match &card {
+        Card::Tulip(card) => ("a DEC 21140", card.mac()),
+        Card::Ne2000(card) => ("an NE2000", card.mac()),
+    };
     let [a, b, c, d, e, f] = mac;
-    user::logln!("the network card is {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}");
+    user::logln!("the network card, {kind}, is {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}");
     let messenger =
         core::cell::RefCell::new(Messenger::new(files::through(VAULT), Post { card }, mac));
     // He looks at the card after every question, and every tick.
@@ -83,18 +91,30 @@ fn serve(
     }
 }
 
+/// The network card, whichever this machine has.
+enum Card {
+    Tulip(Tulip),
+    Ne2000(Ne2000),
+}
+
 /// What he works with.
 struct Post {
-    card: Ne2000,
+    card: Card,
 }
 
 impl Host for Post {
     fn send(&mut self, frame: &[u8]) {
-        self.card.send(frame);
+        match &mut self.card {
+            Card::Tulip(card) => card.send(frame),
+            Card::Ne2000(card) => card.send(frame),
+        }
     }
 
     fn receive(&mut self, room: &mut [u8; MAX_FRAME]) -> Option<usize> {
-        self.card.receive(room)
+        match &mut self.card {
+            Card::Tulip(card) => card.receive(room),
+            Card::Ne2000(card) => card.receive(room),
+        }
     }
 
     fn now(&self) -> u64 {

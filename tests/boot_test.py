@@ -13,12 +13,22 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple
 
 TIMEOUT = 30
 PASSED, STOPPED = 33, 35
 
+
+class Case(NamedTuple):
+    name: str
+    words: str
+    status: int
+    lines: list
+    card: str = "ne2k_isa"
+
+
 CASES = [
-    (
+    Case(
         "boots, raises the ring-0/3 walls, runs ring 3, and passes its self-test",
         "selftest",
         PASSED,
@@ -45,7 +55,7 @@ CASES = [
             "[check] michael: 2 angels are on his list",
             "[vault] 3 files, 4029 KiB free of 4031",
             "[check] vault: read a file, and wrote and removed one of 100,000 bytes",
-            "[gabriel] the network card is 52:54:00:12:34:56",
+            "[gabriel] the network card, an NE2000, is 52:54:00:12:34:56",
             "[check] gabriel: he drives the network card, and keeps his allies to himself",
             "[check] writs: the screen, devices, restarts and updates are all refused without one",
             "[check] all checks passed",
@@ -54,7 +64,7 @@ CASES = [
             "[keep] selftest: passed",
         ],
     ),
-    (
+    Case(
         "a ring-3 task that crashes is ended, and the Keep keeps running",
         "selftest test=crash",
         PASSED,
@@ -67,7 +77,7 @@ CASES = [
             "[keep] selftest: passed",
         ],
     ),
-    (
+    Case(
         "Michael starts a fallen angel again, with its memory as new",
         "selftest test=supervise",
         PASSED,
@@ -80,7 +90,7 @@ CASES = [
             "[keep] supervise: Michael healed the fallen angel; Rook stands watch over itself",
         ],
     ),
-    (
+    Case(
         "the console boot runs the device-free self-check (the GRUB ISO path)",
         "selftest console",
         PASSED,
@@ -92,25 +102,36 @@ CASES = [
             "[keep] selftest: passed",
         ],
     ),
-    (
+    Case(
+        "a card that reaches memory by itself can't be told where, and loses nothing",
+        "selftest test=card",
+        PASSED,
+        [
+            "[check] card: frames arrive whole, and the lists and their places are out of reach",
+            "[check] all checks passed",
+            "[keep] selftest: passed",
+        ],
+        "tulip",
+    ),
+    Case(
         "reading the null page faults and fails closed",
         "selftest test=null",
         STOPPED,
         ["[keep] test: reading address 0", "touching 0x0 (error 0x0); stopping"],
     ),
-    (
+    Case(
         "writing to the Keep's code faults (W^X)",
         "selftest test=wx",
         STOPPED,
         ["[keep] test: writing to the Keep's code", "(error 0x3); stopping"],
     ),
-    (
+    Case(
         "executing data faults (no-execute)",
         "selftest test=nx",
         STOPPED,
         ["[keep] test: executing data", "(error 0x11); stopping"],
     ),
-    (
+    Case(
         "an interrupt with no gate fails closed",
         "selftest test=stray",
         STOPPED,
@@ -120,7 +141,7 @@ CASES = [
             "interrupt 0x40 arrived, and it has no gate",
         ],
     ),
-    (
+    Case(
         "overflowing the boot stack hits its guard page and double-faults safely",
         "selftest test=stack",
         STOPPED,
@@ -130,7 +151,7 @@ CASES = [
             "is in the guard page below the boot stack: a stack overflow",
         ],
     ),
-    (
+    Case(
         "overflowing a kernel task's stack hits its guard and stops the machine",
         "selftest test=taskstack",
         STOPPED,
@@ -144,17 +165,17 @@ CASES = [
 ]
 
 
-def run(kernel, disk, cmdline, log):
+def run(kernel, disk, case, log):
     if os.path.exists(log):
         os.remove(log)
     command = [
-        "qemu-system-x86_64", "-cpu", "max", "-kernel", kernel, "-append", cmdline,
+        "qemu-system-x86_64", "-cpu", "max", "-kernel", kernel, "-append", case.words,
         "-m", "128M", "-display", "none", "-no-reboot",
         "-serial", f"file:{log}",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-        # A NE2000 NIC on QEMU's user network, so Gabriel has a card to drive.
+        # A network card on QEMU's user network, so Gabriel has one to drive.
         "-netdev", "user,id=n0",
-        "-device", "ne2k_isa,netdev=n0",
+        "-device", f"{case.card},netdev=n0",
         # A snapshot, so the cases can share the disk and none changes it.
         "-drive", f"file={disk},format=raw,if=ide,snapshot=on",
     ]
@@ -176,24 +197,24 @@ def main():
 
     logs = [os.path.join(log_dir, f"case{i}.log") for i in range(len(CASES))]
     with ThreadPoolExecutor(os.cpu_count()) as pool:
-        runs = list(pool.map(lambda case, log: run(kernel, disk, case[1], log), CASES, logs))
+        runs = list(pool.map(lambda case, log: run(kernel, disk, case, log), CASES, logs))
 
     failures = 0
-    for (name, _, want_status, want_lines), log, (status, output) in zip(CASES, logs, runs):
+    for case, log, (status, output) in zip(CASES, logs, runs):
         problems = []
         if status is None:
             problems.append(f"timed out after {TIMEOUT}s")
-        elif status != want_status:
-            problems.append(f"exit status {status}, expected {want_status}")
-        problems += [f"missing {line!r}" for line in want_lines if line not in output]
+        elif status != case.status:
+            problems.append(f"exit status {status}, expected {case.status}")
+        problems += [f"missing {line!r}" for line in case.lines if line not in output]
         if problems:
             failures += 1
-            print(f"FAIL  {name}")
+            print(f"FAIL  {case.name}")
             for p in problems:
                 print(f"      {p}")
             print(f"      serial log: {log}")
         else:
-            print(f"ok    {name}")
+            print(f"ok    {case.name}")
     print(f"{len(CASES) - failures} of {len(CASES)} boot tests passed")
     sys.exit(1 if failures else 0)
 

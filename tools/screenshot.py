@@ -45,7 +45,7 @@ def main():
         "-display", "none", "-no-reboot",
         "-serial", f"file:{serial}",
         "-monitor", f"unix:{monitor},server,nowait",
-        # A NE2000 NIC on QEMU's user network, as Gabriel expects.
+        # A network card that Gabriel can drive.
         "-netdev", "user,id=n0",
         "-device", "ne2k_isa,netdev=n0",
         # The Vault's disk, which the self-check reads and writes.

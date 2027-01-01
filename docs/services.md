@@ -134,7 +134,7 @@ folders. Nothing on the disk is encrypted yet.
 
 ## Gabriel: allies, and nobody else
 
-<sub>`tidings/`, `user/src/bin/gabriel.rs`, `user/src/ne2000.rs`</sub>
+<sub>`tidings/`, `user/src/bin/gabriel.rs`, `user/src/tulip.rs`, `user/src/ne2000.rs`</sub>
 
 Gabriel drives the network card, and he alone hears from outside the machine.
 He speaks to this Rook's allies, and to nobody else.
@@ -157,15 +157,19 @@ is while you have it castle.
 that get lost, come twice, or overtake each other. The network in the tests does
 one of these to every fourth packet, and an update still takes only seconds.
 
-**Little to take over.** Gabriel is a program like any other. He can reach the
-card's ports, his own part of the Vault, and the releases that he passes on, and
+**Little to take over.** Gabriel is a program like any other. He can drive the
+card, and reach his own part of the Vault and the releases that he passes on, and
 nothing else. What he hands to Raphael is checked like anything from outside. If
-he falls, Michael brings him back.
+he falls, Michael brings him back. Someone who took him over could listen to the
+whole network, and spoil the small chip that holds the card's address. They could
+not reach memory through the card: where in memory it works is
+[up to the Keep](keep.md#writs-and-messages).
 
 What he doesn't do yet, plainly:
 
-- He can drive only one card, the NE2000. QEMU has it, but Hyper-V, VirtualBox,
-  VMware and today's computers don't. Everything else works without one.
+- He can drive only two cards: the DEC 21140, which is the *legacy network
+  adapter* in Hyper-V, and the NE2000. QEMU has both, but VirtualBox, VMware and
+  today's computers have neither. Everything else works without one.
 - Allies find each other only on the same local network, not across the
   internet.
 - All they do for each other is pass on updates. There are no messages and no

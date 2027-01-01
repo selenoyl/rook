@@ -173,6 +173,14 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// Where they are. They are all in a row.
+    pub fn range(&self) -> Range {
+        Range {
+            start: self.start,
+            end: self.end,
+        }
+    }
+
     /// Hand out the same frames once more. Whoever got them last must be
     /// done with them.
     pub fn refill(&mut self) {

@@ -30,6 +30,10 @@ from functools import partial
 from machine import NEXT, RELEASE, ROOT, TRIAL_TIMEOUT, UPDATES, Bench, answers, last_line, run, shows
 
 ALLY = os.path.join(ROOT, "target/x86_64-unknown-linux-gnu/release/examples/ally")
+# The network cards that a Rook can drive, by QEMU's names. The first is almost the one in Hyper-V.
+TULIP, NE2000 = "tulip", "ne2k_isa"
+# The shortest frame on Ethernet, without its checksum. Not every card fills up one that is shorter.
+SHORTEST = 60
 # What the network does to a frame, and how often.
 LOST, REPEATED, LATE = 0.08, 0.05, 0.15
 # The most a late one is late, in seconds.
@@ -115,13 +119,13 @@ class Town:
         self.benches, self.allies = [], []
         self.work = tempfile.mkdtemp(prefix="rook-town-")
 
-    def rook(self, image):
-        """A machine that starts with this image, and has an empty Vault."""
+    def rook(self, image, kind):
+        """A machine that starts with this image, and has an empty Vault and this kind of network card."""
         number, port = len(self.benches) + 1, self.network.plug_in()
         args = argparse.Namespace(image=image, text=self.args.text, vga="std")
         bench = Bench(args, [
             "-netdev", f"socket,id=net,udp=127.0.0.1:{self.network.port},localaddr=127.0.0.1:{port}",
-            "-device", f"ne2k_isa,netdev=net,mac={card(number).hex(':')}"])
+            "-device", f"{kind},netdev=net,mac={card(number).hex(':')}"])
         self.benches.append(bench)
         bench.make_vault()
         return bench
@@ -199,6 +203,15 @@ def uptime(machine):
     return hours * 3600 + minutes * 60 + seconds
 
 
+def stop_card(machine):
+    """Stop a machine's network card from outside, as if something went wrong in it."""
+    tulip = re.search(r"PCI device 1011:0019.*?I/O at 0x([0-9a-f]+)", machine.command("info pci"), re.S)
+    if tulip:
+        machine.command(f"o /w {int(tulip[1], 16) + 0x30:#x} 0")
+    else:
+        machine.command("o /b 0x300 0x21")
+
+
 def castle(older, newer, answer):
     """Castle on both machines, and give them both this answer. Returns the code if it was the same."""
     older.type("clear\ncastle tower\n")
@@ -222,7 +235,8 @@ def befriend(machine, name, ally):
 
 def castling(town):
     """Two Rooks meet, and nobody else learns that they are there."""
-    (old, old_up), (new, new_up) = town.rook(town.args.older).boot(), town.rook(town.args.newer).boot()
+    (old, old_up), (new, new_up) = town.rook(town.args.older, TULIP).boot(), town.rook(
+        town.args.newer, NE2000).boot()
     network, strange = town.network, [*strange_frames(1), *strange_frames(2)]
     yield "two Rooks start, and one is newer", old_up and new_up and old.ask("about\n", f"Rook {RELEASE}") and new.ask(
         "about\n", f"Rook {NEXT}")
@@ -252,23 +266,27 @@ def castling(town):
 
 def updating(town):
     """The older one gets its update from the newer one, and keeps it."""
-    place = town.rook(town.args.older)
-    (old, old_up), (new, new_up) = place.boot(), town.rook(town.args.newer).boot()
+    place = town.rook(town.args.older, NE2000)
+    (old, old_up), (new, new_up) = place.boot(), town.rook(town.args.newer, TULIP).boot()
     yield "two more become allies", old_up and new_up and castle(old, new, "y") and old.wait_for(
         answers("tower is an ally now")) and new.wait_for(answers("cottage is an ally now"))
     castled = [uptime(m) for m in (old, new)]
     newest = f"Nobody has a newer one than release {NEXT}"
     yield "the newer one has nobody to update from", new.ask("update\n", newest) and any(
         line.split() == ["cottage", "has", RELEASE] for line in new.screen())
+    stop_card(old)
+    stop_card(new)
     old.type("clear\nupdate\n")
-    yield "the older one gets the newer release from its ally", old.wait_for(
+    yield "the older one gets the newer release from its ally, though both cards had stopped", old.wait_for(
         answers(f"The shell is now release {NEXT}."), UPDATE_TIMEOUT) and old.ask("about\n", f"Rook {NEXT}")
     yield "and there is nothing newer after that", old.ask("update\n", newest)
     for m, then in zip((old, new), castled):
         while uptime(m) <= then + AFTER_CASTLING:
             time.sleep(0.5)
-    yield "all that they ever said, said again by a stranger, gets no answer", town.network.stays_quiet(
-        after=list(town.network.said))
+    said = list(town.network.said)
+    yield "each spoke under its own card's address, and in no frame that a card would have to fill up", {
+        frame[6:12] for frame in said} == {card(1), card(2)} and min(map(len, said)) >= SHORTEST
+    yield "all that they ever said, said again by a stranger, gets no answer", town.network.stays_quiet(after=said)
     old, up = place.boot()
     yield "the new release is still there after a power cut", up and old.ask("about\n", f"Rook {NEXT}")
     old.type("clear\ncrash\n")
@@ -285,7 +303,7 @@ def bad_allies(town):
     package[-1] ^= 1
     with open(forged, "wb") as f:
         f.write(package)
-    m, up = town.rook(town.args.older).boot()
+    m, up = town.rook(town.args.older, TULIP).boot()
     allies = [("forger", [forged]), ("leaver", [good, "leaves"]), ("friend", [good])]
     yield "three others become allies", up and all(befriend(m, name, town.ally(*how)) for name, how in allies)
     os.remove(forged)
@@ -299,7 +317,7 @@ def bad_allies(town):
 def silent_release(town):
     """A release that the Round Table sealed, and that doesn't work."""
     town.network.bad = False
-    m, up = town.rook(town.args.older).boot()
+    m, up = town.rook(town.args.older, NE2000).boot()
     yield "one more becomes an ally", up and befriend(m, "friend", town.ally(os.path.join(UPDATES, "silent")))
     m.type("clear\nupdate\n")
     yield "a release that never checks in makes way for the old one", m.wait_for(

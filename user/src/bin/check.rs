@@ -16,13 +16,15 @@
 //!   handle 6  ask Gabriel
 //!
 //! The peer's one Writ is to listen at handle 0, and the third copy's to ask
-//! the peer, at handle 0 too.
+//! the peer, at handle 0 too. In the role that checks the network card, that
+//! card is at handle 0, and nothing else.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use user::abi::card::{MAX_FRAME, MODE, ROM, STATUS};
 use user::abi::{MAX_IMAGE, MAX_LOG, MAX_MESSAGE, MAX_PART, RELEASE, arg, call, check, status};
 use user::allies::{self, Trouble};
 use user::angels::{self, MAX_LIST, State, angels};
@@ -42,6 +44,8 @@ const NO_WRIT: u64 = 7;
 /// Where the peer listens, and where the third copy asks it.
 const ASKED: u64 = 0;
 const ASKS_PEER: u64 = 0;
+/// The network card, for the copy that checks it.
+const CARD: u64 = 0;
 
 /// Where the Keep's image starts: memory no user task may touch.
 const KEEP_IMAGE: u64 = 0xFFFF_FFFF_8000_0000;
@@ -64,7 +68,11 @@ fn main(arg: u64) -> ! {
         }
         _ => {}
     }
-    match run_checks(role != check::CONSOLE) {
+    let result = match role {
+        check::CARD => card(),
+        role => run_checks(role != check::CONSOLE),
+    };
+    match result {
         Ok(()) => {
             let _ = user::log("all checks passed");
             user::exit(0)
@@ -237,6 +245,12 @@ fn writs() -> Result<(), &'static str> {
         no(Console::new(NO_WRIT).bytes(b"Rook is broken")),
         "writing on the screen without a Console Writ is refused",
     )?;
+    for number in call::CARD_RESET..=call::CARD_RECEIVE {
+        expect(
+            no(user::call(number, [MICHAEL, MODE]).map(drop)),
+            "driving the network card without a Card Writ is refused",
+        )?;
+    }
     let _ =
         user::log("writs: the screen, devices, restarts and updates are all refused without one");
     Ok(())
@@ -640,5 +654,97 @@ fn network() -> Result<(), &'static str> {
         "Gabriel's allies are out of reach",
     )?;
     let _ = user::log("gabriel: he drives the network card, and keeps his allies to himself");
+    Ok(())
+}
+
+/// The network card moves frames to and from memory by itself. They must
+/// arrive whole, and nobody may tell it where in memory to work. Here it
+/// hears only itself.
+fn card() -> Result<(), &'static str> {
+    /// Send, and hear all of that.
+    const LOOP: u32 = 1 << 13 | 1 << 10 | 1 << 6 | 1 << 1;
+    /// How many frames can wait to go out, and to be taken.
+    const GOING_OUT: usize = 16;
+    const COMING_IN: usize = 32;
+
+    let bad = |number, args: [u64; 3], error| {
+        let [second, third, fourth] = args;
+        refused(user::call(number, [CARD, second, third, fourth]), error)
+    };
+    for register in (0..64).chain([u64::MAX]) {
+        if ![STATUS, MODE, ROM].contains(&register) {
+            expect(
+                bad(call::CARD_GET, [register, 0, 0], Error::BadArgument)
+                    && bad(call::CARD_SET, [register, 0, 0], Error::BadArgument),
+                "the card's other registers are out of reach",
+            )?;
+        }
+    }
+    expect(
+        bad(call::CARD_SET, [MODE, 1 << 32, 0], Error::BadArgument),
+        "a value that is too large for a register is refused",
+    )?;
+    let (ours, too_long) = (MESSAGE.as_ptr() as u64, MAX_FRAME as u64 + 1);
+    expect(
+        bad(call::CARD_SEND, [ours, too_long, 0], Error::TooLong)
+            && bad(call::CARD_SEND, [KEEP_IMAGE, 60, 0], Error::BadAddress),
+        "a frame that is too long, or from the Keep's memory, is refused",
+    )?;
+    expect(
+        bad(call::CARD_RECEIVE, [KEEP_IMAGE, 60, 0], Error::BadAddress)
+            && bad(call::CARD_RECEIVE, [ours, 60, 0], Error::BadAddress),
+        "a frame into the Keep's memory, or read-only memory, is refused",
+    )?;
+
+    // No two frames are the same.
+    let frame = |n: usize, length: usize| -> [u8; MAX_FRAME] {
+        core::array::from_fn(|i| (n * 31 + i * 7 + i / 256) as u8 * u8::from(i < length))
+    };
+    let send = |n, length| user::card_send(CARD, &frame(n, length)[..length], false);
+    let mut room = [0; MAX_FRAME];
+    let mut take = |n, length| {
+        let got = user::card_receive(CARD, &mut room);
+        got.is_ok_and(|got| got >= length) && room[..length] == frame(n, length)[..length]
+    };
+    let start = || user::card_reset(CARD).is_ok();
+    let listen = || user::card_set(CARD, MODE, LOOP).is_ok();
+
+    expect(start() && listen(), "the card starts")?;
+    for length in 14..=MAX_FRAME {
+        expect(
+            send(length, length) == Ok(true) && take(length, length),
+            "frames of every length arrive whole",
+        )?;
+    }
+    expect(send(0, 60) == Ok(true) && start(), "it starts over")?;
+    expect(
+        user::card_receive(CARD, &mut [0; 60]) == Ok(0),
+        "and has forgotten what came in before",
+    )?;
+    for n in 0..GOING_OUT {
+        expect(send(n, MAX_FRAME) == Ok(true), "frames wait for it")?;
+    }
+    expect(
+        send(0, MAX_FRAME) == Ok(false),
+        "but not more than there is room for",
+    )?;
+    expect(listen(), "it goes on")?;
+    for n in 0..GOING_OUT {
+        expect(take(n, MAX_FRAME), "they arrive in their order")?;
+    }
+    for n in 0..COMING_IN + 5 {
+        expect(
+            send(n, MAX_FRAME) == Ok(true),
+            "more come in than are taken",
+        )?;
+    }
+    for n in 0..COMING_IN {
+        expect(take(n, MAX_FRAME), "the first of them are kept")?;
+    }
+    expect(
+        user::card_receive(CARD, &mut [0; 60]) == Ok(0) && send(1, 60) == Ok(true) && take(1, 60),
+        "the others are lost, and then it goes on",
+    )?;
+    let _ = user::log("card: frames arrive whole, and the lists and their places are out of reach");
     Ok(())
 }

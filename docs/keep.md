@@ -46,7 +46,7 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
     Keep's higher half (so the Keep stays mapped) and has the program's
     segments and a guard-paged stack in the lower half;
   - a program reaches the Keep only through **system calls** (`int 0x80`):
-    twenty-one of them, listed in `abi/src/lib.rs`. Every argument is
+    twenty-six of them, listed in `abi/src/lib.rs`. Every argument is
     checked; a buffer a task names is confirmed to lie in the task's own
     memory before the Keep reads it, and anything refused comes back as an
     error, never a fault.
@@ -81,6 +81,11 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
     lands on the next question;
   - an **I/O Writ** grants a task a range of I/O ports, so a driver can
     run in ring 3 and reach only its own device;
+  - a **Card Writ** is for a network card that moves frames to and from memory
+    by itself. Told wrong, such a card could reach all of memory. So the lists
+    that tell it where to work stay with the Keep, in memory that nobody else
+    gets, and the driver does the rest from ring 3. Rook doesn't use an IOMMU
+    yet, which would hold the card itself to that memory;
   - a **Console Writ** lets a task write on the screen. What the screen says
     is what a person trusts, so nobody else can;
   - **Restart** and **Update Writs** let one task watch and heal another, or
@@ -150,7 +155,7 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
 | `keep/src/main.rs` | Boot sequence, self-checks, the protection attacks, fail-closed policy |
 | `keep/src/muster.rs` | Who takes a post at boot, and every Writ they get |
 | `keep/src/garrison.rs` | What each user task runs and the memory it runs in: starting it, updating it, going back |
-| `keep/src/arch/` | Everything low-level: boot assembly, CPU and the ring-0/3 walls, GDT, IDT and entry stubs, page tables, the virtual memory layout, the graphics screen, the local APIC and its timer, the legacy PIC and PIT, saved task and syscall state, the interrupt-safe cell, port I/O, serial, VGA, Multiboot access. One of the two places `unsafe` is allowed |
+| `keep/src/arch/` | Everything low-level: boot assembly, CPU and the ring-0/3 walls, GDT, IDT and entry stubs, page tables, the virtual memory layout, the graphics screen, the local APIC and its timer, the legacy PIC and PIT, saved task and syscall state, the interrupt-safe cell, port I/O, the PCI bus, the lists of the network card, serial, VGA, Multiboot access. One of the two places `unsafe` is allowed |
 | `keep/linker.ld` | Places the Keep in the higher half, each section on its own pages |
 | `keep/src/bootinfo.rs` | Parser for the boot loader's memory map, command line and graphics mode |
 | `keep/src/frames.rs` | The boot-time frame allocator |
@@ -164,7 +169,7 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
 | `keep/src/screen.rs` | The screen: letters, art and the text console, in graphics or VGA text |
 | `keep/src/banner.rs` | The loading screen and the boot report |
 | `abi/` | The system-call interface (call numbers, errors, message and status encodings), shared by the Keep and the user programs |
-| `user/` | Rook's user programs: Michael the supervisor, `check` the ring-3 test program, `vault` the storage service, `gabriel` the messenger, `raphael` the healer, `ward` for testing updates, and `shell` the console; `ata.rs`, `ne2000.rs` and `ps2.rs` in `user/src/` are the ring-3 disk, network and keyboard drivers. `user/src/sys.rs` is the other place `unsafe` is allowed |
+| `user/` | Rook's user programs: Michael the supervisor, `check` the ring-3 test program, `vault` the storage service, `gabriel` the messenger, `raphael` the healer, `ward` for testing updates, and `shell` the console; `ata.rs`, `tulip.rs`, `ne2000.rs` and `ps2.rs` in `user/src/` are the ring-3 disk, network and keyboard drivers. `user/src/sys.rs` is the other place `unsafe` is allowed |
 | `crypto/` | Rook's cryptography, from the specs: SHA-2, SHA-3/SHAKE, HMAC, HKDF, ChaCha20-Poly1305, X25519, Ed25519, ML-KEM-1024, ML-DSA-87, SLH-DSA, verified against the official vectors. No `unsafe`, no external crates |
 | `drawbridge/` | How two Rooks prove who they are and agree on keys: the first handshake with its code to compare, and resuming after that. Built on `crypto`. No `unsafe` |
 | `seal/` | The Great Seal: the Round Table policy and k-of-n Ed25519 + SLH-DSA signatures over software updates, built on `crypto`. No `unsafe` |

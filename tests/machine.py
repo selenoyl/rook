@@ -240,6 +240,11 @@ def only_a_prompt(lines):
     return lines[:1] == ["rook>"] and not any(lines[1:])
 
 
+def is_up(lines):
+    """The shell has just started. On a busy computer, the disk may have been slow, and Rook says so."""
+    return only_a_prompt(lines[1:] if lines[:1] == ["Waiting for the disk..."] else lines)
+
+
 def strokes(cell):
     """Which pixels of a cell are more letter than background, in any color."""
     if cell == bytes(FIELD) * (len(cell) // 3):
@@ -350,7 +355,7 @@ class Bench:
         self.machine = Machine(self.args, self.disk if disk else None, self.card)
         return self.machine
 
-    def boot(self, disk=True, until=only_a_prompt, timeout=BOOT_TIMEOUT):
+    def boot(self, disk=True, until=is_up, timeout=BOOT_TIMEOUT):
         """Start again. Returns the machine, and whether the shell came up, or `until` was true."""
         m = self.start(disk)
         return m, m.wait_for(until, timeout)

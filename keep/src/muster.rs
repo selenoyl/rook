@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::arch::tulip;
 use crate::bootinfo::BootInfo;
 use crate::frames::Frames;
 use crate::garrison::{self, Recruit};
@@ -38,7 +39,7 @@ const DISK_PORTS: Writ = Writ::Io {
     base: 0x1F0,
     count: 8,
 };
-/// The NE2000 network card, for Gabriel.
+/// The NE2000 network card, for Gabriel, if there is no other.
 const NETWORK_PORTS: Writ = Writ::Io {
     base: 0x300,
     count: 0x20,
@@ -80,6 +81,11 @@ pub fn muster(boot: &BootInfo, frames: &mut Frames) -> Watch {
         Some("crash") => {
             let check = hall.stand("check", programs::CHECK, abi::check::CRASH, &[]);
             return Watch::Crash { check, michael };
+        }
+        Some("card") => {
+            let card = hall.network_card();
+            let check = hall.stand("check", programs::CHECK, abi::check::CARD, &[card]);
+            return Watch::Checks(check);
         }
         Some("taskstack") => {
             // A kernel task that overflows its stack: a ring-0 fault, so the
@@ -234,7 +240,7 @@ impl Hall<'_> {
 
     fn gabriel(&mut self) -> usize {
         let writs = [
-            NETWORK_PORTS,
+            self.network_card(),
             Writ::Listen {
                 endpoint: GABRIEL_EP,
             },
@@ -245,5 +251,16 @@ impl Hall<'_> {
             Writ::File(programs::SHELL_PACKAGE),
         ];
         self.stand("gabriel", programs::GABRIEL, 0, &writs)
+    }
+
+    /// The Writ for the network card. One that moves frames to and from
+    /// memory by itself gets memory for that here.
+    fn network_card(&mut self) -> Writ {
+        let memory = tulip::is_here().then(|| self.frames.set_aside(tulip::PAGES));
+        if memory.flatten().is_some_and(tulip::take) {
+            Writ::Card
+        } else {
+            NETWORK_PORTS
+        }
     }
 }

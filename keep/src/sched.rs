@@ -90,6 +90,9 @@ pub enum Writ {
     Io { base: u16, count: u16 },
     /// The right to write on the screen's text console.
     Console,
+    /// The right to drive the network card in `arch::tulip`, short of telling
+    /// it where in memory to work.
+    Card,
 }
 
 /// Bytes in a task's own memory: a message, or room for one. Checked when
@@ -636,6 +639,13 @@ pub fn file(handle: u64) -> Option<&'static [u8]> {
 pub fn console_allows(handle: u64) -> bool {
     SCHEDULER
         .with(|s| matches!(s.cap(s.current, handle), Some(Writ::Console)))
+        .unwrap_or(false)
+}
+
+/// Whether the running task holds a Card Writ at `handle`.
+pub fn card_allows(handle: u64) -> bool {
+    SCHEDULER
+        .with(|s| matches!(s.cap(s.current, handle), Some(Writ::Card)))
         .unwrap_or(false)
 }
 

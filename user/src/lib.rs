@@ -19,6 +19,7 @@ pub mod files;
 pub mod ne2000;
 pub mod ps2;
 pub mod round_table;
+pub mod tulip;
 
 pub use abi;
 use abi::call;
@@ -212,6 +213,36 @@ pub fn io_read(handle: u64, port: u16, buf: &mut [u8]) -> Result<(), Refused> {
 pub fn io_write(handle: u64, port: u16, buf: &[u8]) -> Result<(), Refused> {
     let (address, words) = (buf.as_ptr() as u64, (buf.len() / 2) as u64);
     call(call::IO_WRITE, [handle, u64::from(port), address, words]).map(drop)
+}
+
+/// Have the network card that a Card Writ at `handle` names start over, and
+/// be silent.
+pub fn card_reset(handle: u64) -> Result<(), Refused> {
+    call(call::CARD_RESET, [handle]).map(drop)
+}
+
+/// Read one of its registers, of those in `abi::card`.
+pub fn card_get(handle: u64, register: u64) -> Result<u32, Refused> {
+    call(call::CARD_GET, [handle, register]).map(|value| value as u32)
+}
+
+/// Write to one of them.
+pub fn card_set(handle: u64, register: u64, value: u32) -> Result<(), Refused> {
+    call(call::CARD_SET, [handle, register, value.into()]).map(drop)
+}
+
+/// Have it send a frame, or listen by this filter. False if it still has too
+/// many to send.
+pub fn card_send(handle: u64, frame: &[u8], is_filter: bool) -> Result<bool, Refused> {
+    let (address, length) = (frame.as_ptr() as u64, frame.len() as u64);
+    call(call::CARD_SEND, [handle, address, length, is_filter.into()]).map(|taken| taken != 0)
+}
+
+/// Take the next frame that came in, as much of it as there is room for.
+/// Returns its length, or a few bytes more; 0 if none came in.
+pub fn card_receive(handle: u64, room: &mut [u8]) -> Result<usize, Refused> {
+    let (address, size) = (room.as_mut_ptr() as u64, room.len() as u64);
+    call(call::CARD_RECEIVE, [handle, address, size]).map(|length| length as usize)
 }
 
 /// Fill `buf` with cryptographically-random bytes from the Keep. No Writ

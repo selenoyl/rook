@@ -14,8 +14,10 @@ use crate::arch;
 use crate::arch::cpu;
 use crate::arch::paging::AddressSpace;
 use crate::arch::task::{Context, SyscallFrame};
+use crate::arch::tulip;
 use crate::garrison;
 use crate::sched::{self, Span};
+use abi::card::MAX_FRAME;
 use abi::{
     Error, HASH_LEN, MAX_IO_WORDS, MAX_LOG, MAX_MESSAGE, MAX_PART, MAX_PRINT, MAX_RANDOM,
     MAX_SLEEP, call,
@@ -126,6 +128,10 @@ pub fn handle(frame: SyscallFrame) -> Context {
         }
         call::CHECK_IN => {
             frame.set_result(check_in(args[0]));
+            frame.context()
+        }
+        number @ call::CARD_RESET..=call::CARD_RECEIVE => {
+            frame.set_result(card(number, args));
             frame.context()
         }
         _ => {
@@ -417,4 +423,43 @@ fn read(handle: u64, offset: u64, address: u64, length: u64) -> u64 {
     }
     cpu::copy_to_user(address, part);
     part.len() as u64
+}
+
+/// CARD_RESET to CARD_RECEIVE: drive the network card, with a Card Writ at
+/// the handle that comes first.
+fn card(number: u64, [handle, second, third, fourth, ..]: [u64; 6]) -> u64 {
+    if !sched::card_allows(handle) {
+        return Error::BadCapability.to_raw();
+    }
+    match number {
+        call::CARD_RESET => done(tulip::reset()),
+        call::CARD_GET => tulip::get(second).map_or(Error::BadArgument.to_raw(), u64::from),
+        call::CARD_SET => done(u32::try_from(third).is_ok_and(|value| tulip::set(second, value))),
+        call::CARD_SEND => card_send(second, third, fourth != 0),
+        _ => card_receive(second, third),
+    }
+}
+
+fn card_send(address: u64, length: u64, is_filter: bool) -> u64 {
+    let mut buffer = [0u8; MAX_FRAME];
+    if length > MAX_FRAME as u64 {
+        return Error::TooLong.to_raw();
+    }
+    if !AddressSpace::current().user_range_ok(address, length) {
+        return Error::BadAddress.to_raw();
+    }
+    let frame = &mut buffer[..length as usize];
+    cpu::copy_from_user(frame, address);
+    tulip::send(frame, is_filter).into()
+}
+
+fn card_receive(address: u64, size: u64) -> u64 {
+    let size = size.min(MAX_FRAME as u64);
+    if !AddressSpace::current().user_range_writable(address, size) {
+        return Error::BadAddress.to_raw();
+    }
+    let mut buffer = [0u8; MAX_FRAME];
+    let length = tulip::receive(&mut buffer[..size as usize]);
+    cpu::copy_to_user(address, &buffer[..length]);
+    length as u64
 }

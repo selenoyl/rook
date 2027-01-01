@@ -11,6 +11,7 @@ pub mod idt;
 pub mod layout;
 pub mod multiboot;
 pub mod paging;
+mod pci;
 pub mod pic;
 mod pit;
 mod port;
@@ -23,6 +24,7 @@ pub use port::{drain_port, fill_port, reg_in8, reg_out8};
 pub mod serial;
 pub mod sync;
 pub mod task;
+pub mod tulip;
 pub mod vga;
 
 /// Addresses the CPU uses behind the Keep's back, which must map to the

@@ -73,18 +73,19 @@ updates: user
 run: build $(DISK)
 	$(QEMU) -kernel $(IMAGE) $(DRIVE) $(NET) -serial stdio
 
-# Two Rooks on a network of their own, each with a new disk. The tower is a
-# later release, so once they are allies, the cottage can update from it.
+# Two Rooks on a network of their own, each with a new disk, and each with
+# another kind of network card. The tower is a later release, so once they are
+# allies, the cottage can update from it.
 PAIR = $(QEMU) -name $(1) -append shell -serial file:build/$(1).log \
 	-drive file=build/$(1).img,format=raw,if=ide \
 	-netdev socket,id=n0,localaddr=127.0.0.1:$(2),udp=127.0.0.1:$(3) \
-	-device ne2k_isa,netdev=n0,mac=52:54:00:12:34:$(4)
+	-device $(5),netdev=n0,mac=52:54:00:12:34:$(4)
 
 pair: build updates
 	$(MKVAULT) build/cottage.img
 	$(MKVAULT) build/tower.img
-	$(call PAIR,cottage,7001,7002,01) -kernel $(IMAGE) & \
-	$(call PAIR,tower,7002,7001,02) -kernel $(UPDATES)/keep.bin & \
+	$(call PAIR,cottage,7001,7002,01,ne2k_isa) -kernel $(IMAGE) & \
+	$(call PAIR,tower,7002,7001,02,tulip) -kernel $(UPDATES)/keep.bin & \
 	wait
 
 check:

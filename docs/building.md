@@ -41,18 +41,21 @@ point a COM port at a named pipe.
 first IDE controller, and type `format` once. Rook writes only to a disk that
 was blank when you did that.
 
-**To castle and update,** it needs a network card that Rook can drive, and so far
-that is only an ISA NE2000 at port 0x300: `-device ne2k_isa` in QEMU. Hyper-V,
-VirtualBox and VMware have none. There, `castle` and `update` say so, and the
-rest works as it does with one.
+**To castle and update,** it needs a network card that Rook can drive. In Hyper-V
+that is the **Legacy Network Adapter**. Shut the machine down, and add one under
+*Settings → Add Hardware*. Put both machines on the same virtual switch. In QEMU
+it is `-device tulip` or `-device ne2k_isa`. VirtualBox and VMware have neither.
+There, `castle` and `update` say so, and the rest works as it does with one.
 
 If the screen stays dark, press Esc as the machine starts and pick *Rook, on a
 plain text screen*. The third entry checks the machine and shows the boot
 report instead of the shell.
 
-The ISO is tested in QEMU, with its standard, Cirrus and VMware display
-adapters. The QEMU commands use `-cpu max`, so that SMEP, SMAP and UMIP are
-there; on a CPU without them, the boot report says the walls are OFF.
+The tests run in QEMU: the ISO with the standard, Cirrus and VMware display
+adapters, and the driver for the legacy network adapter with `tulip`, which is
+nearly the same card. In Hyper-V itself that driver is still untested. The QEMU
+commands use `-cpu max`, so that SMEP, SMAP and UMIP are there; on a CPU without
+them, the boot report says the walls are OFF.
 
 ## On the command line
 
@@ -60,7 +63,7 @@ The Keep reads these words from its kernel command line:
 
 | Word | What it does |
 | --- | --- |
-| *(none)* | The self-check, with the Vault and Gabriel. Needs the disk and the NE2000 network card that `make run` attaches, and stops safely without them |
+| *(none)* | The self-check, with the Vault and Gabriel. Needs a disk and a network card, which `make run` attaches, and stops safely without them |
 | `shell` | The loading screen and the shell |
 | `console` | The self-check, without a disk or network card |
 | `text` | Use the plain text screen |
@@ -76,8 +79,10 @@ under a minute.
   refusal the protocols must make, random and corrupted packets, and a power cut
   at every moment that matters.
 - **Boot tests** (`tests/boot_test.py`) start the Keep with a command line and
-  check its log and how it ended. Four must succeed: the full self-check, the
-  console boot, a crashed task the Keep ends, and one Michael heals. Six attack
+  check its log and how it ended. Five must succeed: the full self-check, the
+  console boot, a crashed task the Keep ends, one Michael heals, and a network
+  card that moves frames to and from memory by itself. That one must lose none of
+  them, and its driver must have no way to send it elsewhere in memory. Six attack
   the Keep's own protections and must be stopped:
 
 | Test | The attack | What stops it |
@@ -91,9 +96,10 @@ under a minute.
 
 - **The network test** (`tests/net_test.py`) has Rooks castle and update each
   other on a network that loses, repeats and delays frames, the same way each time
-  for the same `--seed`. It cuts the power in between. It also plays a stranger,
-  who sends them everything they ever said and must not hear a word, and bad
-  allies, who offer forged and broken releases or leave halfway
+  for the same `--seed`. Some have one kind of network card and some the other. In
+  between, it cuts the power and stops the cards. It also plays a stranger, who
+  sends them everything they ever said and must not hear a word, and bad allies,
+  who offer forged and broken releases or leave halfway
   (`tidings/examples/ally.rs`).
 - **The shell test** (`tests/shell_test.py`) types on the keyboard and reads the
   letters back out of the pixels, in graphics and in text mode. It also checks

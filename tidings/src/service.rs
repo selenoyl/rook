@@ -152,7 +152,9 @@ impl Trouble {
 impl core::fmt::Display for Trouble {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         f.write_str(match self {
-            Trouble::NoCard => "there is no network card that Rook can use",
+            Trouble::NoCard => {
+                "there is no network card that Rook can use; in Hyper-V, add a legacy adapter"
+            }
             Trouble::NoAlly => "there is no ally by that name",
             Trouble::NameTaken => "another ally has that name",
             Trouble::Full => "there is no room for another ally",

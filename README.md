@@ -38,10 +38,11 @@ make iso     # build build/rook.iso, for a virtual machine or a PC
 ```
 
 The ISO shows the screen above while it starts, and then the shell. In Hyper-V,
-use a **Generation 1** machine. Type `help`, or `crash` to bring the shell down
-and watch the system heal it. Give it a blank disk and it keeps your files, too.
-With `make pair`, type `castle` at both machines to make them allies, and then
-`update` at the cottage. [More on building and booting →](docs/building.md)
+use a **Generation 1** machine, and add a **Legacy Network Adapter** if it is to
+meet another Rook. Type `help`, or `crash` to bring the shell down and watch the
+system heal it. Give it a blank disk and it keeps your files, too. With
+`make pair`, type `castle` at both machines to make them allies, and then `update`
+at the cottage. [More on building and booting →](docs/building.md)
 
 ## What is inside
 
@@ -85,9 +86,9 @@ all in this repository. `unsafe` is allowed in two places, and
 
 ## What is next
 
-1. **More network cards.** So far Rook can drive only an NE2000. QEMU has one,
-   but Hyper-V and today's PCs don't.
-2. **UEFI,** so that newer PCs and Hyper-V Generation 2 can boot it.
+1. **UEFI,** so that newer PCs and Hyper-V Generation 2 can boot it.
+2. **More network cards.** So far Rook can drive Hyper-V's legacy adapter and an
+   NE2000. VirtualBox, VMware and today's PCs have neither.
 
 ---
 
