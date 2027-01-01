@@ -27,6 +27,12 @@ impl Console {
         Ok(())
     }
 
+    /// How many columns and rows of characters the screen has.
+    pub fn size(self) -> (usize, usize) {
+        let size = crate::call(call::PRINT, [self.writ]).unwrap_or(0);
+        ((size >> 32) as usize, size as u32 as usize)
+    }
+
     /// Write text in `color`, one of the colors in `abi::console`.
     pub fn colored(self, color: u8, text: &str) {
         self.color(color);

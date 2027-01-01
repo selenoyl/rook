@@ -1,147 +1,170 @@
 //! A small ATA (IDE) disk driver, in ring 3.
 //!
-//! This is a user-space driver: it reaches the controller only through the
-//! capability-gated I/O system calls, holding an I/O Writ for the primary
-//! bus's ports and nothing else. It is PIO (the CPU moves every word, no
-//! DMA), polled (no interrupts), LBA28, master drive — the simplest thing
-//! that reads and writes the Vault's blocks. It implements
-//! [`vault::BlockDevice`], so the filesystem rides on top unchanged.
+//! It reaches the controller only through an I/O Writ for the primary bus's
+//! ports. It is as simple as a disk driver gets: the first drive on the
+//! bus, 28-bit addresses, one block at a time, and the CPU moves every word.
+//! Nothing interrupts it; it looks at the drive's status until it is ready,
+//! and gives up on one that takes too long.
 
-use vault::{BLOCK, BlockDevice};
+use crate::TICKS_PER_SECOND;
+use vault::{BLOCK, BlockDevice, Error};
 
-// Primary ATA bus: the I/O ports, which the driver's Writ must cover.
+// The bus's registers.
 const DATA: u16 = 0x1F0;
-const SECTOR_COUNT: u16 = 0x1F2;
-const LBA_LOW: u16 = 0x1F3;
-const LBA_MID: u16 = 0x1F4;
-const LBA_HIGH: u16 = 0x1F5;
+/// How many blocks, and the low, middle and high byte of the first one's
+/// number. Its top four bits go into `DRIVE`.
+const ADDRESS: [u16; 4] = [0x1F2, 0x1F3, 0x1F4, 0x1F5];
 const DRIVE: u16 = 0x1F6;
-const STATUS: u16 = 0x1F7; // reading: status; writing: command
-const COMMAND: u16 = 0x1F7;
+/// Read for the status, written with a command.
+const STATUS: u16 = 0x1F7;
 
-const CMD_READ: u8 = 0x20;
-const CMD_WRITE: u8 = 0x30;
-const CMD_FLUSH: u8 = 0xE7;
-const CMD_IDENTIFY: u8 = 0xEC;
+const READ: u8 = 0x20;
+const WRITE: u8 = 0x30;
+const FLUSH_CACHE: u8 = 0xE7;
+const IDENTIFY: u8 = 0xEC;
 
-const ST_BSY: u8 = 0x80;
-const ST_DRQ: u8 = 0x08;
-const ST_ERR: u8 = 0x01;
+const BUSY: u8 = 0x80;
+const FAULT: u8 = 0x20;
+const HAS_DATA: u8 = 0x08;
+const FAILED: u8 = 0x01;
 
-/// LBA28 addresses a drive up to this many sectors.
-const MAX_LBA28: u64 = 0x0FFF_FFFF;
+/// What the status reads as when there is no bus at all.
+const NO_BUS: u8 = 0xFF;
+/// The most blocks 28 bits can address.
+const MAX_BLOCKS: u32 = 1 << 28;
 
-/// Status reads to poll before giving up, so a missing or stuck drive
-/// fails instead of hanging. A real transfer finishes in far fewer.
-const POLL_LIMIT: u32 = 50_000_000;
+/// How long a drive may take over a block, as it may have to spin up, and
+/// over writing out all it holds in its cache.
+const PATIENCE: u64 = 10 * TICKS_PER_SECOND;
+const FLUSH_PATIENCE: u64 = 30 * TICKS_PER_SECOND;
 
-/// The ATA driver for the primary master, holding its I/O Writ handle.
+/// The first drive on the primary bus.
 pub struct Ata {
-    io: u64,
-    sectors: u64,
+    writ: u64,
+    blocks: u32,
+    /// Whether it has a cache to flush.
+    caches: bool,
 }
 
 impl Ata {
-    /// Probe the primary master with IDENTIFY and return a driver for it,
-    /// or `None` if no drive answers. `io` is the handle of the task's I/O
-    /// Writ covering the primary bus's ports.
-    pub fn open(io: u64) -> Option<Ata> {
-        let drive = Ata { io, sectors: 0 };
-        // A floating bus with no drive reads status 0xFF.
-        if drive.status()? == 0xFF {
+    /// Look for a drive, through the I/O Writ at `writ`. None if there is
+    /// none, or if it isn't a hard disk.
+    pub fn open(writ: u64) -> Option<Ata> {
+        let mut drive = Ata {
+            writ,
+            blocks: 0,
+            caches: false,
+        };
+        if drive.status().ok()? == NO_BUS {
             return None;
         }
-        drive.out(DRIVE, 0xA0)?; // select master
-        drive.out(SECTOR_COUNT, 0)?;
-        drive.out(LBA_LOW, 0)?;
-        drive.out(LBA_MID, 0)?;
-        drive.out(LBA_HIGH, 0)?;
-        drive.out(COMMAND, CMD_IDENTIFY)?;
-        if drive.status()? == 0 {
-            return None; // no drive
+        drive.command(0xA0, [0; 4], IDENTIFY).ok()?;
+        if drive.status().ok()? == 0 {
+            return None;
         }
-        drive.wait_data().ok()?;
-        let mut identify = [0u8; BLOCK];
-        crate::io_read(io, DATA, &mut identify).ok()?;
-        // LBA28 total sectors: the u32 at word 60 (bytes 120..124).
-        let sectors =
-            u32::from_le_bytes([identify[120], identify[121], identify[122], identify[123]]) as u64;
-        Some(Ata { io, sectors })
+        drive.wait_for_data().ok()?;
+        let mut answer = [0; BLOCK];
+        crate::io_read(writ, DATA, &mut answer).ok()?;
+        let word = |i: usize| u16::from_le_bytes([answer[2 * i], answer[2 * i + 1]]);
+        let blocks = u32::from(word(60)) | u32::from(word(61)) << 16;
+        drive.blocks = blocks.min(MAX_BLOCKS);
+        // Bits 14 and 15 say that the rest of the word means something.
+        drive.caches = word(83) >> 14 == 0b01 && word(83) & 1 << 12 != 0;
+        Some(drive)
     }
 
-    fn status(&self) -> Option<u8> {
-        crate::io_in(self.io, STATUS).ok()
+    fn status(&self) -> Result<u8, Error> {
+        crate::io_in(self.writ, STATUS).map_err(|_| Error::Device)
     }
 
-    fn out(&self, port: u16, value: u8) -> Option<()> {
-        crate::io_out(self.io, port, value).ok()
+    fn set(&self, register: u16, value: u8) -> Result<(), Error> {
+        crate::io_out(self.writ, register, value).map_err(|_| Error::Device)
     }
 
-    /// Poll until the drive is not busy, returning the status byte.
-    fn wait_not_busy(&self) -> Result<u8, vault::Error> {
-        for _ in 0..POLL_LIMIT {
-            let s = self.status().ok_or(vault::Error::Device)?;
-            if s & ST_BSY == 0 {
-                return Ok(s);
+    /// Give the drive a command, with what goes into `DRIVE` and `ADDRESS`.
+    fn command(&self, drive: u8, registers: [u8; 4], command: u8) -> Result<(), Error> {
+        self.set(DRIVE, drive)?;
+        for (register, value) in ADDRESS.into_iter().zip(registers) {
+            self.set(register, value)?;
+        }
+        self.set(STATUS, command)?;
+        // Its status means nothing for the next 400 ns. Each look at it
+        // takes at least 100.
+        for _ in 0..4 {
+            self.status()?;
+        }
+        Ok(())
+    }
+
+    /// Give the drive a command about block `at`.
+    fn block_command(&self, at: u64, command: u8) -> Result<(), Error> {
+        let at = u32::try_from(at).ok().filter(|&at| at < self.blocks);
+        let [low, mid, high, top] = at.ok_or(Error::Device)?.to_le_bytes();
+        self.wait(PATIENCE)?;
+        self.command(0xE0 | top, [1, low, mid, high], command)
+    }
+
+    /// Wait until the drive is no longer busy, and return its status.
+    fn wait(&self, patience: u64) -> Result<u8, Error> {
+        let start = crate::now();
+        loop {
+            let status = self.status()?;
+            if status & BUSY == 0 {
+                return Ok(status);
+            }
+            match crate::now().saturating_sub(start) {
+                // Most often it takes no time at all.
+                0 => {}
+                waited if waited < patience => {
+                    let _ = crate::sleep(1);
+                }
+                _ => return Err(Error::Device),
             }
         }
-        Err(vault::Error::Device)
     }
 
-    /// Poll until the drive has data ready (not busy, DRQ set), or a error.
-    fn wait_data(&self) -> Result<(), vault::Error> {
-        for _ in 0..POLL_LIMIT {
-            let s = self.status().ok_or(vault::Error::Device)?;
-            if s & ST_BSY != 0 {
-                continue;
-            }
-            if s & ST_ERR != 0 {
-                return Err(vault::Error::Device);
-            }
-            if s & ST_DRQ != 0 {
-                return Ok(());
-            }
+    /// Wait for the drive to be done, and see whether it did it.
+    fn finish(&self, patience: u64) -> Result<u8, Error> {
+        let status = self.wait(patience)?;
+        if status & (FAILED | FAULT) != 0 {
+            return Err(Error::Device);
         }
-        Err(vault::Error::Device)
+        Ok(status)
     }
 
-    /// Select the drive and point it at one sector at `lba`.
-    fn seek(&self, lba: u64) -> Result<(), vault::Error> {
-        if lba > MAX_LBA28 {
-            return Err(vault::Error::Device);
+    /// Wait until the drive has a block to give, or wants one.
+    fn wait_for_data(&self) -> Result<(), Error> {
+        if self.finish(PATIENCE)? & HAS_DATA == 0 {
+            return Err(Error::Device);
         }
-        self.wait_not_busy()?;
-        let dev = || vault::Error::Device;
-        self.out(DRIVE, 0xE0 | ((lba >> 24) as u8 & 0x0F))
-            .ok_or_else(dev)?;
-        self.out(SECTOR_COUNT, 1).ok_or_else(dev)?;
-        self.out(LBA_LOW, lba as u8).ok_or_else(dev)?;
-        self.out(LBA_MID, (lba >> 8) as u8).ok_or_else(dev)?;
-        self.out(LBA_HIGH, (lba >> 16) as u8).ok_or_else(dev)?;
         Ok(())
     }
 }
 
 impl BlockDevice for Ata {
-    fn read_block(&mut self, lba: u64, buf: &mut [u8; BLOCK]) -> Result<(), vault::Error> {
-        self.seek(lba)?;
-        self.out(COMMAND, CMD_READ).ok_or(vault::Error::Device)?;
-        self.wait_data()?;
-        crate::io_read(self.io, DATA, buf).map_err(|_| vault::Error::Device)
-    }
-
-    fn write_block(&mut self, lba: u64, buf: &[u8; BLOCK]) -> Result<(), vault::Error> {
-        self.seek(lba)?;
-        self.out(COMMAND, CMD_WRITE).ok_or(vault::Error::Device)?;
-        self.wait_data()?;
-        crate::io_write(self.io, DATA, buf).map_err(|_| vault::Error::Device)?;
-        // Flush the drive's write cache so the bytes reach the medium.
-        self.out(COMMAND, CMD_FLUSH).ok_or(vault::Error::Device)?;
-        self.wait_not_busy()?;
-        Ok(())
-    }
-
     fn blocks(&self) -> u64 {
-        self.sectors
+        self.blocks.into()
+    }
+
+    fn read_block(&mut self, at: u64, buf: &mut [u8; BLOCK]) -> Result<(), Error> {
+        self.block_command(at, READ)?;
+        self.wait_for_data()?;
+        crate::io_read(self.writ, DATA, buf).map_err(|_| Error::Device)
+    }
+
+    fn write_block(&mut self, at: u64, buf: &[u8; BLOCK]) -> Result<(), Error> {
+        self.block_command(at, WRITE)?;
+        self.wait_for_data()?;
+        crate::io_write(self.writ, DATA, buf).map_err(|_| Error::Device)?;
+        self.finish(PATIENCE).map(drop)
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        if !self.caches {
+            return Ok(());
+        }
+        self.wait(PATIENCE)?;
+        self.command(0xE0, [0; 4], FLUSH_CACHE)?;
+        self.finish(FLUSH_PATIENCE).map(drop)
     }
 }

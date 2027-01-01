@@ -160,8 +160,7 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
 | `signet/` | The Signet: MAC and full-signature approvals of sensitive actions from a Knight, built on `crypto` and `drawbridge`. No `unsafe` |
 | `courier/` | Courier: reliable, multi-stream delivery over a lossy datagram link, each packet sealed — the transport that rides inside Drawbridge over UDP. No `unsafe` |
 | `net/` | Packet framing: Ethernet, ARP, IPv4 and UDP, parsed and built under the Gatehouse rules. No `unsafe` |
-| `vault/` | The Vault filesystem over a `BlockDevice` trait, host-tested. No `unsafe` |
-| `tools/mkvault.py` | Builds a raw disk image holding a Vault filesystem |
+| `vault/` | The Vault: the filesystem, and the questions other programs may ask of it. Host-tested, with power cuts. No `unsafe` |
 | `tools/screen_art.py` | Turns the crest and the fonts into what the Keep draws, in `keep/assets/` |
 | `assets/` | The Rook crest; Rufus, the watchman; and the fonts, [Cinzel](https://github.com/NDISCOVER/Cinzel) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), both under the SIL Open Font License |
 | `UNSAFE.md` | Every unsafe use, and why it is sound |

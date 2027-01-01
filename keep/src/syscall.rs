@@ -175,15 +175,12 @@ fn message_room(address: u64, size: u64) -> Result<Span, Error> {
     Ok(Span { address, length })
 }
 
-/// PRINT: write the task's text to the VGA console at the cursor, if it
-/// holds a Console Writ. What the screen says is what a person trusts, so
-/// no other task may write there.
+/// PRINT: write the task's text on the screen at the cursor, if it holds a
+/// Console Writ. What the screen says is what a person trusts, so no other
+/// task may write there.
 fn print(handle: u64, address: u64, length: u64) -> u64 {
     if !sched::console_allows(handle) {
         return Error::BadCapability.to_raw();
-    }
-    if length == 0 {
-        return 0;
     }
     if length > MAX_PRINT {
         return Error::TooLong.to_raw();
@@ -194,8 +191,8 @@ fn print(handle: u64, address: u64, length: u64) -> u64 {
     let mut buffer = [0u8; MAX_PRINT as usize];
     let bytes = &mut buffer[..length as usize];
     cpu::copy_from_user(bytes, address);
-    crate::screen::console_write(bytes);
-    0
+    let (cols, rows) = crate::screen::console_write(bytes);
+    (cols as u64) << 32 | rows as u64
 }
 
 fn checked_sleep(ticks: u64) -> Result<u64, Error> {

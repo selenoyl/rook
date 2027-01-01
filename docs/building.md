@@ -23,11 +23,15 @@ the art.
 
 `make iso` builds `build/rook.iso`, which boots through an ordinary BIOS and
 GRUB, as a CD or from a USB stick. It goes straight to the start page and the
-shell, and needs no disk and no network card.
+shell. It needs no disk and no network card.
 
 **Hyper-V:** make a **Generation 1** machine and attach `rook.iso` as its DVD.
 Generation 2 is UEFI only, which Rook doesn't support yet. For the boot log,
 point a COM port at a named pipe.
+
+**To keep files,** give the machine a new hard disk as the first drive on its
+first IDE controller, and type `format` once. Rook writes only to a disk that
+was blank when you did that.
 
 If the screen stays dark, press Esc as the machine starts and pick *Rook, on a
 plain text screen*. The third entry checks the machine and shows the boot
@@ -76,7 +80,8 @@ under a minute.
 - **The network test** (`tests/net_test.py`) puts two Rooks on one wire.
 - **The shell test** (`tests/shell_test.py`) types on the keyboard and reads the
   letters back out of the pixels, in graphics and in text mode. It also checks
-  the start page's art pixel for pixel.
+  the start page's art pixel for pixel, cuts the power to see that files are
+  still there, and makes sure a disk with something else on it stays untouched.
 - **Review checks** (`tools/check.py`): `unsafe` only where it is allowed and
   listed in [UNSAFE.md](../UNSAFE.md), and the Keep under 10,000 lines.
 

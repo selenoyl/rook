@@ -67,3 +67,6 @@ dependencies = [
 [[package]]
 name = "vault"
 version = "0.9.0"
+dependencies = [
+ "abi",
+]

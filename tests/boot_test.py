@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Boot tests for the Keep, run in QEMU without a window.
 
-Usage: boot_test.py KERNEL
+Usage: boot_test.py KERNEL DISK
 
 Each case boots the Keep with a kernel command line, waits for it to exit
 QEMU through the isa-debug-exit device, and checks the exit status and
@@ -43,10 +43,8 @@ CASES = [
             "[check] drawbridge: authenticated session established and verified",
             "[check] messages: up to 8 KiB arrive whole, and no wait outlasts its limit",
             "[check] michael: 2 angels are on his list",
-            "[vault] disk: write and read-back verified",
-            "[vault] disk 256 blocks, filesystem has 3 file(s), 252 blocks free",
-            "[vault] motd: The Keep holds. Rook stands watch.",
-            "[check] vault: read, wrote and deleted a file",
+            "[vault] 3 files, 4029 KiB free of 4031",
+            "[check] vault: read a file, and wrote and removed one of 100,000 bytes",
             "[gabriel] gabriel: ARP reply, gateway 10.0.2.2 is at",
             "[gabriel] gabriel: DHCP offer of 10.0.2.15, IPv4/UDP datagrams round-trip",
             "[gabriel] gabriel: network card sends and receives on a real link",
@@ -173,7 +171,7 @@ CASES = [
 ]
 
 
-def run(kernel, cmdline, log):
+def run(kernel, disk, cmdline, log):
     if os.path.exists(log):
         os.remove(log)
     command = [
@@ -184,13 +182,9 @@ def run(kernel, cmdline, log):
         # A NE2000 NIC on QEMU's user network, so Gabriel has a card to drive.
         "-netdev", "user,id=n0",
         "-device", "ne2k_isa,netdev=n0",
+        # A snapshot, so the cases can share the disk and none changes it.
+        "-drive", f"file={disk},format=raw,if=ide,snapshot=on",
     ]
-    # Attach the Vault's disk image if it was built next to the kernel, so
-    # the storage service has a disk to drive.
-    disk = os.path.join(os.path.dirname(os.path.abspath(kernel)), "disk.img")
-    if os.path.exists(disk):
-        # A snapshot, so the cases can share the image and none changes it.
-        command += ["-drive", f"file={disk},format=raw,if=ide,snapshot=on"]
     try:
         proc = subprocess.run(command, timeout=TIMEOUT)
         status = proc.returncode
@@ -201,15 +195,15 @@ def run(kernel, cmdline, log):
 
 
 def main():
-    if len(sys.argv) != 2:
+    if len(sys.argv) != 3:
         sys.exit(__doc__)
-    kernel = sys.argv[1]
+    kernel, disk = sys.argv[1:]
     log_dir = os.path.join(os.path.dirname(os.path.abspath(kernel)), "test-logs")
     os.makedirs(log_dir, exist_ok=True)
 
     logs = [os.path.join(log_dir, f"case{i}.log") for i in range(len(CASES))]
     with ThreadPoolExecutor(os.cpu_count()) as pool:
-        runs = list(pool.map(lambda case, log: run(kernel, case[1], log), CASES, logs))
+        runs = list(pool.map(lambda case, log: run(kernel, disk, case[1], log), CASES, logs))
 
     failures = 0
     for (name, _, want_status, want_lines), log, (status, output) in zip(CASES, logs, runs):

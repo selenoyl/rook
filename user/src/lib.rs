@@ -14,6 +14,7 @@ pub mod sys;
 pub mod angels;
 pub mod ata;
 pub mod console;
+pub mod files;
 pub mod ne2000;
 pub mod ps2;
 pub mod round_table;
@@ -73,7 +74,7 @@ pub fn logf(args: fmt::Arguments) -> Result<(), Refused> {
 /// Log a formatted line, like `kprintln!` but from a user program.
 #[macro_export]
 macro_rules! logln {
-    ($($arg:tt)*) => { let _ = $crate::logf(format_args!($($arg)*)); };
+    ($($arg:tt)*) => {{ let _ = $crate::logf(format_args!($($arg)*)); }};
 }
 
 /// LOG with any address and length, valid or not.

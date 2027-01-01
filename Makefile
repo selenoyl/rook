@@ -11,6 +11,8 @@ USER_DIR := target/x86_64-unknown-none/release
 HOST     := x86_64-unknown-linux-gnu
 IMAGE    := build/keep.bin
 DISK     := build/disk.img
+TEST_DISK := build/test.img
+MKVAULT  := cargo run --quiet --release -p vault --example mkvault --target $(HOST) --
 ISO      := build/rook.iso
 QEMU     := qemu-system-x86_64 -cpu max -m 128M -no-reboot
 DRIVE    := -drive file=$(DISK),format=raw,if=ide
@@ -37,12 +39,17 @@ $(IMAGE): user FORCE
 	mkdir -p build
 	objcopy -O binary $(KERNEL) $(IMAGE)
 
-# The Vault's disk: a raw image with a small filesystem, built by mkvault.
+# A disk for the Vault, with a few files on it. What you write there stays;
+# delete it to start over. The tests have one of their own, always new.
 disk: $(DISK)
 
 $(DISK):
 	mkdir -p build
-	python3 tools/mkvault.py $(DISK)
+	$(MKVAULT) $(DISK)
+
+$(TEST_DISK): FORCE
+	mkdir -p build
+	$(MKVAULT) $(TEST_DISK)
 
 run: build $(DISK)
 	$(QEMU) -kernel $(IMAGE) $(DRIVE) $(NET) -serial stdio
@@ -50,16 +57,16 @@ run: build $(DISK)
 check:
 	cargo fmt --check
 	cargo clippy --release -- -D warnings
-	cargo clippy --release -p seal --example great_seal --target $(HOST) -- -D warnings
+	cargo clippy --release -p seal -p vault --examples --target $(HOST) -- -D warnings
 	cargo test -p courier -p crypto -p drawbridge -p net -p seal -p signet -p vault --target $(HOST)
 	python3 tools/check.py
 
 # The QEMU suites don't depend on each other, so they run together.
-test: build check $(DISK)
+test: build check $(TEST_DISK)
 	$(MAKE) --no-print-directory -j4 --output-sync=target boot-test net-test shell-test text-test
 
 boot-test:
-	python3 tests/boot_test.py $(IMAGE)
+	python3 tests/boot_test.py $(IMAGE) $(TEST_DISK)
 
 net-test:
 	python3 tests/net_test.py $(IMAGE)
@@ -74,8 +81,8 @@ text-test:
 iso-test: $(ISO)
 	python3 tests/shell_test.py $(ISO)
 
-screen: build $(DISK)
-	python3 tools/screenshot.py $(IMAGE) build/screen.png
+screen: build $(TEST_DISK)
+	python3 tools/screenshot.py $(IMAGE) $(TEST_DISK) build/screen.png
 
 # A bootable GRUB ISO: GRUB loads the Keep as a Multiboot kernel and boots
 # the shell (no disk or NIC assumed). For a BIOS VM such as Hyper-V Gen 1 or

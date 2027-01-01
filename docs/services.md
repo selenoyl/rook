@@ -10,7 +10,7 @@ system are named for angels.
 | **Michael** | the supervisor | watches other tasks and brings them back when they fall |
 | **Raphael** | the healer | applies updates, and only sealed ones |
 | **Gabriel** | the messenger | drives the network card and talks to other machines |
-| **The Vault** | storage | drives the disk and serves files |
+| **The Vault** | storage | drives the disk and keeps files on it, through power cuts too |
 | **The shell** | the console | the keyboard and the screen, for a person |
 
 ## Michael: the supervisor
@@ -28,13 +28,18 @@ each has fallen. `angels` in the shell asks him for it.
 
 ## The shell
 
-<sub>`user/src/bin/shell.rs`</sub>
+<sub>`user/src/bin/shell/`</sub>
 
 ![The shell](images/shell.png)
 
-The shell holds three Writs: one for the keyboard's ports, one for the screen
-and one to ask Michael. `help` lists its commands. Up and Down recall earlier
-lines, Ctrl-C drops a line, and Ctrl-L clears the screen.
+The shell holds four Writs: one for the keyboard's ports, one for the screen,
+and one each to ask Michael and the Vault. `help` lists its commands. Up and
+Down recall earlier lines, Ctrl-C drops a line, and Ctrl-L clears the screen.
+
+`files`, `read`, `write` and `remove` work on your files in the Vault. `write
+notes` takes the lines you type until one that is only a dot. `disk` says what
+the disk holds, and `format` makes a blank one a Vault. Without a disk, the
+rest of the shell works as it does with one.
 
 `crash` brings the shell down with a real fault. The Keep ends that one task,
 Michael sees it fall, and a moment later you have a fresh prompt.
@@ -71,32 +76,35 @@ What it doesn't do yet, plainly:
 
 ## The Vault: storage
 
-<sub>`vault/`</sub>
+<sub>`vault/`, `user/src/bin/vault.rs`, `user/src/ata.rs`</sub>
 
-The Vault is Rook's first general OS service, and it shows the microkernel
-model end to end: a **device driver and a filesystem running in ring 3**,
-reaching the disk only through a capability.
+The Vault keeps files on the computer's first hard disk. It is a program like
+any other: its disk driver reaches the controller through an I/O Writ, so a bug
+in it can't reach anything else.
 
-- The `vault` crate is the filesystem: a superblock with a fixed
-  directory, files in contiguous extents, bump allocation. It is
-  read-write — deleting a file reclaims its blocks by sliding the files
-  above the gap down into it, so the layout stays packed with no free list
-  to reason about. It rides on a `BlockDevice` trait, so it is the same
-  code on real hardware and over an in-memory device in its host tests,
-  and it treats the disk as untrusted — a corrupt superblock or an
-  out-of-range entry is refused, not followed.
-- `user::ata` is a small PIO, polled, LBA28 ATA driver. It is a *user*
-  program: it reaches the controller only through the Keep's I/O system
-  calls, holding an I/O Writ for the primary bus's ports and nothing else.
-- The `vault` task puts the two together: it mounts the disk and serves files
-  to the tasks that hold a Writ to ask it. They can read, write and delete.
-  At boot the Vault reports the disk's geometry and files, and `check` reads
-  the shipped motd, then writes a file, reads it back and deletes it.
+**A power cut does no harm.** A changed file goes to free blocks, never over the
+old one. Once it is safely on the disk, the Vault writes its directory over the
+*older* of two copies, and that is the moment the change happens. Each copy has
+a checksum and a generation number, so one cut short counts as never written. A
+test cuts the power at every moment of a busy run, and another does it to a
+whole machine.
 
-So the only code that touches the disk hardware is a ring-3 task the Keep
-could end like any other, and a bug there cannot corrupt the Keep. The
-on-disk image is built by `tools/mkvault.py` and attached to QEMU as an IDE
-drive.
+**The disk is untrusted.** All of the directory is checked before any of it is
+used. A disk that holds something else is never written to, and can't be
+formatted either. That takes a blank one.
+
+**Each program reaches only its own part.** The Keep tells the Vault who is
+asking, and the files are divided into areas:
+
+| Area | Who may use it | What it is for |
+| --- | --- | --- |
+| `home` | the shell | your files |
+| `releases` | Raphael; Gabriel may read | updates to keep and pass on |
+| `ledger` | Raphael | which versions may no longer run |
+| `keys` | Gabriel | who this machine is, and whom it knows |
+
+A Vault has room for 256 files, with names of up to 32 characters and no
+folders. Nothing on the disk is encrypted yet.
 
 ## Gabriel: on a real wire
 

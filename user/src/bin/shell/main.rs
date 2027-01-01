@@ -1,7 +1,7 @@
 //! The shell: where a person talks to Rook. It reads the keyboard through a
-//! PS/2 driver, draws on the screen, and runs a handful of commands that
-//! put the Keep through its paces. It needs no disk and no network card, so
-//! it is what the GRUB ISO boots into on a plain PC or VM.
+//! PS/2 driver, draws on the screen, keeps files in the Vault, and has a
+//! handful of commands that put the Keep through its paces. It gets by
+//! without a disk, so it is what the GRUB ISO boots into on a plain PC or VM.
 //!
 //! It is an ordinary ring-3 task, and if it falls Michael brings it back:
 //! `crash` shows that.
@@ -10,19 +10,21 @@
 //!   handle 0  an I/O Writ for the PS/2 keyboard ports
 //!   handle 1  a Console Writ, for the screen
 //!   handle 2  ask Michael
+//!   handle 3  ask the Vault
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
-use core::fmt::Write;
+use core::fmt::{Arguments, Write};
+use line::{History, read_line};
 use seal::{Approval, Kind, Manifest, RoundTable, SeatKeys, image_hash, verify_image};
 use user::TICKS_PER_SECOND;
 use user::abi::arg;
 use user::abi::console::{DARK_GRAY, GOLD, GOLD_DARK, LIGHT_GRAY, LIGHT_GREEN, LIGHT_RED, WHITE};
 use user::angels::{self, MAX_LIST, State};
 use user::console::Console;
-use user::ps2::{Key, Keyboard};
+use user::ps2::Keyboard;
 
 const KEYBOARD: u64 = 0;
 const SCREEN: Console = Console::new(1);
@@ -34,6 +36,10 @@ macro_rules! say {
         let _ = writeln!({ SCREEN }, $($arg)*);
     }};
 }
+
+// These use the macro above.
+mod files;
+mod line;
 
 user::program!(main);
 
@@ -51,109 +57,24 @@ fn main(arg: u64) -> ! {
         SCREEN.colored(GOLD, "rook> ");
         SCREEN.color(WHITE);
         let line = read_line(&mut keyboard, &history);
-        SCREEN.colored(LIGHT_GRAY, "\n");
-        history.add(line);
-        run(line.text());
-    }
-}
-
-/// The longest command line.
-const MAX_LINE: usize = 120;
-
-#[derive(Clone, Copy)]
-struct Line {
-    bytes: [u8; MAX_LINE],
-    len: usize,
-}
-
-impl Line {
-    const EMPTY: Line = Line {
-        bytes: [0; MAX_LINE],
-        len: 0,
-    };
-
-    fn text(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len])
-            .unwrap_or("")
-            .trim()
-    }
-}
-
-/// The last few lines typed, newest first.
-struct History {
-    lines: [Line; 16],
-    len: usize,
-}
-
-impl History {
-    fn new() -> History {
-        History {
-            lines: [Line::EMPTY; 16],
-            len: 0,
-        }
-    }
-
-    fn add(&mut self, line: Line) {
-        if line.text().is_empty() || (self.len > 0 && self.lines[0].text() == line.text()) {
-            return;
-        }
-        self.lines.rotate_right(1);
-        self.lines[0] = line;
-        self.len = (self.len + 1).min(self.lines.len());
-    }
-}
-
-/// Read a line, echoing it. Backspace erases, the up and down arrows go
-/// through the history, Ctrl-C drops the line and Ctrl-L clears the screen.
-fn read_line(keyboard: &mut Keyboard, history: &History) -> Line {
-    let mut line = Line::EMPTY;
-    // How far back in the history we are; 0 is the new line.
-    let mut back = 0;
-    loop {
-        let Some(key) = keyboard.poll() else {
-            let _ = user::sleep(1);
-            continue;
-        };
-        match key {
-            Key::Enter => return line,
-            Key::Char(c) if line.len < MAX_LINE => {
-                line.bytes[line.len] = c;
-                line.len += 1;
-                let _ = SCREEN.bytes(&[c]);
-            }
-            Key::Backspace if line.len > 0 => {
-                line.len -= 1;
-                SCREEN.erase(1);
-            }
-            Key::Up | Key::Down => {
-                back = match key {
-                    Key::Up => (back + 1).min(history.len),
-                    _ => back.saturating_sub(1),
-                };
-                SCREEN.erase(line.len);
-                line = match back {
-                    0 => Line::EMPTY,
-                    n => history.lines[n - 1],
-                };
-                let _ = SCREEN.bytes(&line.bytes[..line.len]);
-            }
-            Key::Ctrl(b'c') => {
-                SCREEN.colored(DARK_GRAY, "^C");
-                return Line::EMPTY;
-            }
-            Key::Ctrl(b'l') => {
-                SCREEN.clear();
-                return Line::EMPTY;
-            }
-            _ => {}
+        SCREEN.color(LIGHT_GRAY);
+        if let Some(line) = line {
+            history.add(line);
+            run(line.text().trim(), &mut keyboard);
         }
     }
 }
 
-const COMMANDS: [(&str, &str); 11] = [
+const COMMANDS: [(&str, &str); 17] = [
     ("help", "this list"),
     ("about", "what Rook is"),
     ("angels", "who stands watch"),
+    ("files", "list the files in the Vault"),
+    ("read NAME", "show a file"),
+    ("write NAME", "write a file, from the lines you type"),
+    ("remove NAME", "delete a file"),
+    ("disk", "what the disk holds"),
+    ("format", "make a blank disk a Vault"),
     (
         "crypto",
         "check the cryptography against its official vectors",
@@ -168,30 +89,39 @@ const COMMANDS: [(&str, &str); 11] = [
 ];
 
 /// Run one command line.
-fn run(line: &str) {
+fn run(line: &str, keyboard: &mut Keyboard) {
     let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let rest = rest.trim_start();
     match command {
         "" => {}
         "help" => help(),
         "about" => about(),
         "angels" => angel_list(),
+        "files" | "ls" => files::list(keyboard),
+        "read" | "cat" => files::read(keyboard, rest),
+        "write" => files::write(keyboard, rest),
+        "remove" | "rm" => files::remove(rest),
+        "disk" => files::disk(),
+        "format" => files::format(),
         "crypto" => {
             SCREEN.colored(DARK_GRAY, "checking...\n");
             verdict(
                 crypto::self_test(),
-                "SHA-2, SHA-3, ChaCha20-Poly1305, X25519, Ed25519,\n\
-                 \x20   ML-KEM-1024, ML-DSA-87 and SLH-DSA match their vectors",
+                format_args!(
+                    "SHA-2, SHA-3, ChaCha20-Poly1305, X25519, Ed25519,\n\
+                     \x20   ML-KEM-1024, ML-DSA-87 and SLH-DSA match their vectors"
+                ),
             );
         }
         "drawbridge" => verdict(
             drawbridge::self_test(),
-            "both ends proved who they are and agreed on a key",
+            format_args!("both ends proved who they are and agreed on a key"),
         ),
         "seal" => seal_demo(),
         "rand" => rand_demo(),
         "uptime" => uptime(),
         "echo" => {
-            say!("{}", rest.trim_start());
+            say!("{rest}");
         }
         "crash" => {
             SCREEN.colored(LIGHT_RED, "The shell is going down.\n");
@@ -206,8 +136,8 @@ fn run(line: &str) {
     }
 }
 
-/// Say whether a check passed, and if so, what that shows.
-fn verdict(ok: bool, good: &str) {
+/// Say whether something worked, and if so, what that shows.
+fn verdict(ok: bool, good: Arguments) {
     if ok {
         SCREEN.colored(LIGHT_GREEN, "ok  ");
         SCREEN.color(LIGHT_GRAY);
@@ -215,6 +145,12 @@ fn verdict(ok: bool, good: &str) {
     } else {
         SCREEN.colored(LIGHT_RED, "FAILED\n");
     }
+}
+
+/// Say what didn't work.
+fn failed(why: Arguments) {
+    SCREEN.color(LIGHT_RED);
+    say!("{why}");
 }
 
 fn help() {
@@ -235,7 +171,8 @@ fn about() {
         "Rook is an operating system written from scratch in Rust, security first.\n\
          The Keep, its kernel, stays small; drivers, storage and this shell are\n\
          ordinary programs that can do only what the Keep gave them a Writ for.\n\
-         This shell holds three: the keyboard, the screen, and word with Michael."
+         This shell holds four: the keyboard, the screen, and word with Michael\n\
+         and the Vault."
     );
     SCREEN.colored(
         DARK_GRAY,
@@ -247,8 +184,7 @@ fn about() {
 fn angel_list() {
     let mut room = [0; MAX_LIST];
     let Ok(list) = angels::ask_for_list(MICHAEL, &mut room) else {
-        SCREEN.colored(LIGHT_RED, "Michael doesn't answer.\n");
-        return;
+        return failed(format_args!("Michael doesn't answer."));
     };
     for angel in angels::angels(list) {
         SCREEN.color(GOLD_DARK);
@@ -276,8 +212,7 @@ fn seal_demo() {
     let one = SeatKeys::from_secret(&[0xc1; 32]);
     let two = SeatKeys::from_secret(&[0xc2; 32]);
     let Some(table) = RoundTable::new(1, 1, &[one.public(), two.public()]) else {
-        verdict(false, "");
-        return;
+        return verdict(false, format_args!(""));
     };
     let hash = image_hash(b"rook console demo image");
     let manifest = Manifest {
@@ -294,7 +229,7 @@ fn seal_demo() {
     verdict(
         verify_image(&table, &manifest, &hash, &approvals, now, 0).is_ok()
             && verify_image(&table, &manifest, &other, &approvals, now, 0).is_err(),
-        "the seal holds for its image, and for no other",
+        format_args!("the seal holds for its image, and for no other"),
     );
 }
 
@@ -302,8 +237,7 @@ fn seal_demo() {
 fn rand_demo() {
     let mut bytes = [0u8; 16];
     if user::random(&mut bytes).is_err() {
-        verdict(false, "");
-        return;
+        return verdict(false, format_args!(""));
     }
     for byte in bytes {
         let _ = write!({ SCREEN }, "{byte:02x}");

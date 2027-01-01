@@ -229,29 +229,24 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
     }
 
     // The interactive console (the GRUB ISO boots here): a shell on the
-    // keyboard and the screen, with Writs for those two and nothing else,
-    // and Michael to bring it back if it ever falls.
+    // keyboard and the screen, the Vault for its files, and Michael to bring
+    // either back if it falls.
     if let Some(shell) = booted.shell.as_ref() {
         banner::start_console();
-        let task = spawn_user(
-            "shell",
-            shell,
-            0,
-            &[
-                Writ::Io {
-                    base: KBD_IO_BASE,
-                    count: KBD_IO_COUNT,
-                },
-                Writ::Console,
-                Writ::Ask {
-                    endpoint: MICHAEL_EP,
-                    badge: 0,
-                },
-            ],
-        );
+        let ask = |endpoint| Writ::Ask {
+            endpoint,
+            badge: abi::badge::SHELL,
+        };
+        let keyboard = Writ::Io {
+            base: KBD_IO_BASE,
+            count: KBD_IO_COUNT,
+        };
+        let writs = [keyboard, Writ::Console, ask(MICHAEL_EP), ask(VAULT_EP)];
+        let task = spawn_user("shell", shell, 0, &writs);
         let michael = spawn_user("michael", &booted.michael, 0, &[MICHAEL_LISTENS]);
         let writ = restart_writ(task, 0, shell, programs::SHELL);
         sched::grant(michael, SHELL_POST, writ);
+        spawn_vault(&booted.vault, michael);
         arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);
         kprintln!("[keep] sched: timer on, {TICKS_PER_SECOND} ticks a second");
         kprintln!("[keep] console: shell ready on the keyboard and screen (task {task})");
@@ -284,9 +279,7 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
         }
         _ => {
             let check = spawn_check(&booted, abi::check::CALLS);
-            let vault = spawn_vault(&booted.vault);
-            let writ = restart_writ(vault, 0, &booted.vault, programs::VAULT);
-            sched::grant(michael, VAULT_POST, writ);
+            spawn_vault(&booted.vault, michael);
             let role = abi::gabriel::DHCP;
             let gabriel = spawn_gabriel(&booted.gabriel, role);
             let writ = restart_writ(gabriel, role, &booted.gabriel, programs::GABRIEL);
@@ -600,23 +593,25 @@ fn restart_writ(slot: usize, role: u64, program: &user::Program, image: &'static
 fn spawn_check(booted: &Booted, role: u64) -> usize {
     let listen = Writ::Listen { endpoint: PEER_EP };
     spawn_user("peer", &booted.peer, abi::check::PEER, &[listen]);
-    let ask = |endpoint| Writ::Ask { endpoint, badge: 0 };
+    let ask = |endpoint| Writ::Ask {
+        endpoint,
+        badge: abi::badge::CHECK,
+    };
     let writs = [ask(MICHAEL_EP), ask(VAULT_EP), ask(PEER_EP)];
     spawn_user("check", &booted.check, role, &writs)
 }
 
-/// Start the Vault, with an I/O Writ for the ATA bus and its endpoint.
-fn spawn_vault(program: &user::Program) -> usize {
+/// Start the Vault, with an I/O Writ for the ATA bus and its endpoint, under
+/// Michael's watch.
+fn spawn_vault(program: &user::Program, michael: usize) {
     let disk = Writ::Io {
         base: ATA_IO_BASE,
         count: ATA_IO_COUNT,
     };
-    spawn_user(
-        "vault",
-        program,
-        0,
-        &[disk, Writ::Listen { endpoint: VAULT_EP }],
-    )
+    let listen = Writ::Listen { endpoint: VAULT_EP };
+    let vault = spawn_user("vault", program, 0, &[disk, listen]);
+    let writ = restart_writ(vault, 0, program, programs::VAULT);
+    sched::grant(michael, VAULT_POST, writ);
 }
 
 /// Start the `gabriel` messenger in the given role: an I/O Writ for the

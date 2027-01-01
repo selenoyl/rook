@@ -10,6 +10,8 @@ person uses. In graphics it recognizes the Keep's letters in the pixels; in
 VGA text mode (--text, for a kernel) it reads the text buffer. --vga picks
 another of QEMU's display adapters, and --save saves the start page, which
 needs Pillow.
+
+The disks are made with vault/examples/mkvault.rs, which `make` builds first.
 """
 import argparse
 import os
@@ -21,10 +23,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 BOOT_TIMEOUT = 20
 STEP_TIMEOUT = 15
-ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../keep/assets")
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+ASSETS = os.path.join(ROOT, "keep/assets")
+MKVAULT = os.path.join(ROOT, "target/x86_64-unknown-linux-gnu/release/examples/mkvault")
 
 # The graphics screen: see keep/src/screen.rs and tools/screen_art.py.
 FIELD, GOLD = (0x15, 0x17, 0x1B), (0xF2, 0xC2, 0x30)
@@ -38,18 +43,22 @@ KEY_NAMES = {" ": "spc", "\n": "ret", "-": "minus", ".": "dot", ",": "comma", "/
 
 
 class Machine:
-    def __init__(self, image, work, text=False, vga="std"):
-        self.text = text
-        self.iso = image.endswith(".iso")
-        self.cols = TEXT_COLS if text else COLS
-        self.dump = os.path.join(work, "screen.ppm")
+    def __init__(self, args, disk=None):
+        self.text = args.text
+        self.iso = args.image.endswith(".iso")
+        self.cols = TEXT_COLS if self.text else COLS
         self.letters = letters()
-        self.serial_log = os.path.join(work, "serial.log")
-        monitor = os.path.join(work, "monitor.sock")
-        boot = ["-cdrom", image] if image.endswith(".iso") else ["-kernel", image, "-append", "shell text" if text else "shell"]
+        self.work = tempfile.mkdtemp(prefix="rook-shell-")
+        self.dump = os.path.join(self.work, "screen.ppm")
+        self.serial_log = os.path.join(self.work, "serial.log")
+        monitor = os.path.join(self.work, "monitor.sock")
+        words = "shell text" if self.text else "shell"
+        boot = ["-boot", "d", "-cdrom", args.image] if self.iso else ["-kernel", args.image, "-append", words]
+        drive = ["-drive", f"file={disk},format=raw,if=ide,index=0"] if disk else []
         self.qemu = subprocess.Popen(
             ["qemu-system-x86_64", "-cpu", "max", "-m", "128M", "-display", "none", "-no-reboot",
-             "-vga", vga, "-serial", f"file:{self.serial_log}", "-monitor", f"unix:{monitor},server,nowait", *boot])
+             "-vga", args.vga, "-serial", f"file:{self.serial_log}", "-monitor", f"unix:{monitor},server,nowait",
+             *boot, *drive])
         deadline = time.time() + 10
         while True:
             try:
@@ -119,8 +128,15 @@ class Machine:
             under = cell[-2 * CELL_W * 3:]
             if under == bytes(GOLD) * (2 * CELL_W):
                 cell = cell[:-len(under)] + bytes(FIELD) * (2 * CELL_W)
-            text += self.letters.get(strokes(cell), "#")
+            text += self.letter(strokes(cell))
         return text.rstrip()
+
+    def letter(self, shape):
+        """The letter with these strokes, or "#". In some colors a pixel or two come out differently."""
+        if shape not in self.letters:
+            near = (c for known, c in self.letters.items() if sum(a != b for a, b in zip(known, shape)) <= 2)
+            self.letters[shape] = next(near, "#")
+        return self.letters[shape]
 
     def wait_for(self, what, timeout=STEP_TIMEOUT):
         """Wait for `what(screen lines)` to be true; returns whether it was."""
@@ -131,9 +147,24 @@ class Machine:
             time.sleep(0.1)
         return False
 
+    def ask(self, typed, want):
+        """Type a command on a clear screen; returns whether `want` came back."""
+        self.type("clear\n")
+        cleared = self.wait_for(lambda lines: [line for line in lines if line] == ["rook>"])
+        self.type(typed)
+        return cleared and self.wait_for(answers(want))
+
+    def report(self):
+        """What to look at when a step failed."""
+        log = open(self.serial_log, errors="replace").readlines()
+        return ["the screen:", *(f"| {line}" for line in self.screen()),
+                "the end of the serial log:", *(f"| {line.rstrip()}" for line in log[-8:])]
+
     def stop(self):
+        """Cut the power."""
         self.qemu.kill()
         self.qemu.wait()
+        shutil.rmtree(self.work, ignore_errors=True)
 
 
 def last_line(lines):
@@ -213,15 +244,41 @@ def art_is_right(m):
     return all(pixels[(y * WIDTH + x) * 3:][:len(line)] == line for x, y, line in hero_as_made())
 
 
-def run_steps(m, save):
-    """Each step: its name, and whether it worked."""
-    yield "the shell comes up on the start page", m.wait_for(only_a_prompt(m), BOOT_TIMEOUT)
+class Bench:
+    """Where a part of the test runs: one machine at a time, and its disk."""
+
+    def __init__(self, args):
+        self.args = args
+        self.machine = None
+        self.work = tempfile.mkdtemp(prefix="rook-disks-")
+        self.disk = os.path.join(self.work, "disk.img")
+
+    def boot(self, disk=True):
+        """Cut the power and start again. Returns the machine and whether the shell came up."""
+        if self.machine:
+            self.machine.stop()
+        m = self.machine = Machine(self.args, self.disk if disk else None)
+        return m, m.wait_for(only_a_prompt(m), BOOT_TIMEOUT)
+
+    def clean_up(self):
+        if self.machine:
+            self.machine.stop()
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+# Each part of the test is a list of steps: a name, and whether it worked.
+
+
+def commands(bench):
+    """What the shell does without a disk."""
+    m, up = bench.boot(disk=False)
+    yield "the shell comes up on the start page", up
     if m.iso:
         log = open(m.serial_log, errors="replace").read()
         yield "the screen is the one GRUB set up", "screen: graphics, from the boot loader" in log
     yield "the start page's art is right, pixel for pixel", art_is_right(m)
-    if save:
-        save_screen(m, save)
+    if bench.args.save:
+        save_screen(m, bench.args.save)
     steps = [
         ("help lists the commands", "help\n", "bring the shell down"),
         ("Shift types capitals", "echo Hello Rook\n", "Hello Rook"),
@@ -229,14 +286,18 @@ def run_steps(m, save):
         ("a Drawbridge handshake runs", "drawbridge\n", "agreed on a key"),
         ("a Great Seal verifies, and only for its image", "seal\n", "and for no other"),
         ("uptime counts", "uptime\n", "0h 00m"),
+        ("Michael says who stands watch", "angels\n", "  shell       console     standing"),
+        ("without a disk there are no files, and the shell says so", "files\n", "there is no disk"),
         ("an unknown command is named", "castle\n", "no such command: castle"),
     ]
     for name, typed, want in steps:
-        m.type("clear\n")
-        cleared = m.wait_for(lambda lines: [line for line in lines if line] == ["rook>"])
-        m.type(typed)
-        yield name, cleared and m.wait_for(answers(want))
+        yield name, m.ask(typed, want)
 
+
+def typing(bench):
+    """Editing lines, and bringing the shell down."""
+    m, up = bench.boot(disk=False)
+    yield "the shell comes up without a disk", up
     m.type("echo ab")
     m.press("backspace")
     m.type("c\n")
@@ -257,11 +318,78 @@ def run_steps(m, save):
     for falls in (1, 2):
         m.type("crash\n")
         yield f"Michael brings the crashed shell back ({falls})", m.wait_for(answers(f"Falls so far: {falls}."))
-    for i in range(3):
+    for _ in range(3):
         m.type("help\n")
+        # The keyboard holds few keys while the shell is busy.
+        m.wait_for(answers("bring the shell down"))
     m.type("echo still here\n")
     yield "and it still works, scrolled past the foot of the screen", m.wait_for(
         lambda lines: "still here" in lines and lines[-1] == "rook>")
+
+
+def files(bench):
+    """A blank disk becomes a Vault, and its files outlast a power cut."""
+    with open(bench.disk, "wb") as f:
+        f.truncate(4 << 20)
+    m, up = bench.boot()
+    yield "the shell comes up with a blank disk", up
+    yield "a blank disk is called that", m.ask("disk\n", "the disk is blank")
+    yield "format makes it a Vault", m.ask("format\n", "the disk is a Vault now")
+    yield "but not twice", m.ask("format\n", "the disk is a Vault already")
+    yield "a file is written from the lines typed", m.ask("write notes\nFeed the rook.\n\nRaise the bridge.\n.\n", "notes, 34 bytes")
+    yield "or from the same line", m.ask("write a.draft one line\n", "a.draft, 9 bytes")
+    m.ask("write notes\nsomething else\n", "something else")
+    m.press("ctrl-c")
+    yield "Ctrl-C drops the text", m.wait_for(answers("^C"))
+    yield "a file that isn't there is missed", m.ask("read castle\n", "castle: there is no such file")
+    yield "files lists them by name", m.ask("files\n", "notes") and [
+        line.split(maxsplit=1) for line in m.screen() if "bytes" in line] == [["a.draft", "9 bytes"], ["notes", "34 bytes"]]
+    yield "remove deletes one", m.ask("rm a.draft\n", "a.draft is gone")
+    m, up = bench.boot()
+    yield "the shell comes up after a power cut", up
+    yield "the files are as they were", m.ask("read notes\n", "Raise the bridge.") and [
+        line for line in m.screen() if line][1:-1] == ["Feed the rook.", "Raise the bridge."]
+    yield "and the deleted one stays gone", m.ask("disk\n", "The Vault holds 1 file.")
+
+
+def other_disks(bench):
+    """Disks that another computer wrote: a Vault, and something else."""
+    lines = [f"line {i}" for i in range(1, 101)]
+    text = os.path.join(bench.work, "text")
+    with open(text, "w") as f:
+        f.write("\n".join(lines) + "\n\x1b[31m\x0cnot text")
+    subprocess.run([MKVAULT, bench.disk, f"home/long={text}"], check=True, stdout=subprocess.DEVNULL)
+    m, up = bench.boot()
+    yield "a Vault made on another computer opens", up and m.ask("read motd\n", "The Keep holds.")
+
+    m.type("clear\nread long\n")
+    more, seen = "-- any key for more, q to stop --", set()
+    while m.wait_for(lambda lines: last_line(lines) in (more, "rook>") and not seen.issuperset(lines)):
+        now = m.screen()
+        seen.update(now)
+        if last_line(now) != more:
+            break
+        m.press("spc")
+    yield "a long file is shown a page at a time, and all of it", seen.issuperset(lines)
+    yield "what isn't text in it does nothing to the screen", ".[31m.not text" in seen
+    m.type("clear\nread long\n")
+    m.wait_for(lambda lines: last_line(lines) == more)
+    m.press("q")
+    yield "and q stops it", m.wait_for(lambda lines: last_line(lines) == "rook>") and "line 100" not in m.screen()
+
+    # As a PC's disk starts: code, a partition and a signature.
+    foreign = bytearray(4 << 20)
+    foreign[446:462] = bytes.fromhex("80010100078b3fc43f000000c1ff0f00")
+    foreign[510:512] = b"\x55\xaa"
+    with open(bench.disk, "wb") as f:
+        f.write(foreign)
+    m, up = bench.boot()
+    yield "a disk with something else on it is called that", up and m.ask("disk\n", "something that isn't a Vault")
+    yield "format refuses it", m.ask("format\n", "something that isn't a Vault")
+    yield "nothing else touches it", m.ask("write notes x\n", "something that isn't a Vault") and m.ask(
+        "rm notes\n", "something that isn't a Vault")
+    m.stop()
+    yield "and it is as it was, to the last byte", open(bench.disk, "rb").read() == foreign
 
 
 def save_screen(m, path):
@@ -281,23 +409,27 @@ def main():
     args = parser.parse_args()
     if args.text and args.image.endswith(".iso"):
         parser.error("--text is for a kernel; an .iso picks its own mode")
-    work = tempfile.mkdtemp(prefix="rook-shell-")
-    m = Machine(args.image, work, args.text, args.vga)
-    done = 0
-    try:
-        for name, worked in run_steps(m, args.save):
-            if not worked:
-                print(f"FAIL  {name}\n      the screen:")
-                print("\n".join(f"      | {line}" for line in m.screen()))
-                print("      the end of the serial log:")
-                print("".join(f"      | {line}" for line in open(m.serial_log, errors="replace").readlines()[-8:]))
-                sys.exit(1)
-            done += 1
-            print(f"ok    {name}")
-    finally:
-        m.stop()
-        shutil.rmtree(work, ignore_errors=True)
-    print(f"{done} of {done} shell steps passed{' in text mode' if args.text else ''}")
+
+    def run(part):
+        """Run one part until a step fails; returns what to print."""
+        bench, out = Bench(args), []
+        try:
+            for name, worked in part(bench):
+                out.append(f"{'ok   ' if worked else 'FAIL '} {name}")
+                if not worked:
+                    return out + [f"      {line}" for line in bench.machine.report()], False
+            return out, True
+        finally:
+            bench.clean_up()
+
+    with ThreadPoolExecutor() as pool:
+        results = list(pool.map(run, [commands, typing, files, other_disks]))
+    for out, _ in results:
+        print("\n".join(out))
+    passed = sum(line.startswith("ok") for out, _ in results for line in out)
+    if not all(good for _, good in results):
+        sys.exit(1)
+    print(f"all {passed} shell steps passed{' in text mode' if args.text else ''}")
 
 
 if __name__ == "__main__":

@@ -38,7 +38,8 @@ make iso     # build build/rook.iso, for a virtual machine or a PC
 
 The ISO boots to the shell you see above. In Hyper-V, use a **Generation 1**
 machine. Then type `help`, or `crash` to bring the shell down and watch the
-system heal it. [More on building and booting →](docs/building.md)
+system heal it. Give it a blank disk and it keeps your files, too.
+[More on building and booting →](docs/building.md)
 
 ## What is inside
 
@@ -73,7 +74,7 @@ flowchart TB
 | **Self-healing** | When a program crashes, the Keep ends only that program, and Michael can start it afresh. [→](docs/keep.md#healing) |
 | **Drawbridge** | Private sessions where both ends prove who they are: X25519 + ML-KEM-1024, Ed25519 + ML-DSA-87. [→](docs/security.md#drawbridge-private-proven-sessions) |
 | **The Great Seal** | Raphael applies an update only if enough of the Round Table's seats signed that exact image, each with Ed25519 and SLH-DSA. [→](docs/services.md#raphael-sealed-updates) |
-| **The Vault** | A disk driver and filesystem in ring 3, serving files to the programs that may ask. [→](docs/services.md#the-vault-storage) |
+| **The Vault** | Files on a disk, which outlast a power cut. The driver and the filesystem run in ring 3, and each program reaches only its own part. [→](docs/services.md#the-vault-storage) |
 | **Gabriel and Courier** | A network driver in ring 3, and reliable encrypted delivery between two machines over ordinary Ethernet. [→](docs/services.md#gabriel-on-a-real-wire) |
 
 There are no external crates: the kernel, the drivers and the cryptography are
@@ -85,8 +86,7 @@ all in this repository. `unsafe` is allowed in two places, and
 1. **Updates that travel.** Raphael's update is built into the image today. It
    should arrive over Courier, keep its version counter across reboots, and roll
    back if the new version doesn't come up.
-2. **A fuller Vault.** Files are limited to what fits in one message, 4 KiB.
-3. **More machines.** UEFI, so newer PCs and Hyper-V Generation 2 can boot it.
+2. **More machines.** UEFI, so newer PCs and Hyper-V Generation 2 can boot it.
 
 ---
 

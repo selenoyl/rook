@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Boot the Keep in QEMU without a window and save the screen as a PNG.
 
-Usage: screenshot.py KERNEL OUT.png
+Usage: screenshot.py KERNEL DISK OUT.png
 
 Waits for the Keep to report it is idle on the serial port, then asks
 QEMU's monitor for a screen dump. Needs Pillow to write PNG; without it
@@ -30,9 +30,9 @@ def read_prompt(sock):
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 4:
         sys.exit(__doc__)
-    kernel, out_png = sys.argv[1], sys.argv[2]
+    kernel, disk, out_png = sys.argv[1:]
     work = os.path.join(os.path.dirname(os.path.abspath(out_png)), ".screenshot")
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
@@ -48,12 +48,9 @@ def main():
         # A NE2000 NIC on QEMU's user network, as Gabriel expects.
         "-netdev", "user,id=n0",
         "-device", "ne2k_isa,netdev=n0",
+        # The Vault's disk, which the self-check reads and writes.
+        "-drive", f"file={disk},format=raw,if=ide,snapshot=on",
     ]
-    # Attach the Vault's disk if it was built next to the kernel, so the
-    # storage service — which the boot's self-check talks to — can answer.
-    disk = os.path.join(os.path.dirname(os.path.abspath(kernel)), "disk.img")
-    if os.path.exists(disk):
-        command += ["-drive", f"file={disk},format=raw,if=ide"]
     qemu = subprocess.Popen(command)
     try:
         deadline = time.time() + TIMEOUT

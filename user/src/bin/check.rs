@@ -19,9 +19,10 @@
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use user::abi::{self, MAX_LOG, MAX_MESSAGE, arg, call, check};
+use user::abi::{MAX_LOG, MAX_MESSAGE, arg, call, check};
 use user::angels::{self, MAX_LIST, State, angels};
 use user::console::Console;
+use user::files::{self, Area, Name, PART};
 use user::{Error, FOREVER, Refused};
 
 const MICHAEL: u64 = 0;
@@ -406,38 +407,69 @@ fn supervisor(devices: bool) -> Result<(), &'static str> {
     Ok(())
 }
 
-const OP_READ: u8 = 0;
-const OP_WRITE: u8 = 1;
-const OP_DELETE: u8 = 2;
-const NAME: usize = 16;
+/// What the disk image ships with (vault/examples/mkvault.rs).
+const MOTD: &[u8] = b"The Keep holds. Rook stands watch.\n";
 
-/// Read the file the disk image ships with, then write one, read it back
-/// and delete it.
+/// Read a file the disk came with, then write one longer than any message,
+/// read it back, and remove it.
 fn vault() -> Result<(), &'static str> {
-    let mut room = [0u8; 256];
-    let mut ask = |op: u8, name: &[u8], data: &[u8]| {
-        let mut question = [0u8; 1 + NAME + 64];
-        question[0] = op;
-        question[1..1 + name.len()].copy_from_slice(name);
-        question[1 + NAME..1 + NAME + data.len()].copy_from_slice(data);
-        let question = &question[..1 + NAME + data.len()];
-        let len = user::ask(VAULT, question, &mut room, 5 * abi::TICKS_PER_SECOND)
-            .map_err(|_| "asking the Vault")?;
-        let (&ok, answer) = room[..len].split_first().ok_or("an empty answer")?;
-        let mut file = [0u8; 64];
-        file[..answer.len()].copy_from_slice(answer);
-        Ok::<_, &'static str>((ok == 0).then_some((file, answer.len())))
+    const LENGTH: usize = 100_000;
+    let vault = files::through(VAULT);
+    let name = |name: &[u8]| Name::new(name).map_err(|_| "a good name");
+    let (motd, scratch) = (name(b"motd")?, name(b"scratch")?);
+
+    let mut room = [0; 64];
+    expect(
+        vault.load(Area::Home, &motd, &mut room) == Ok(MOTD),
+        "reading the motd",
+    )?;
+
+    let pattern = |at: usize| (at % 251) as u8;
+    let mut part = [0; PART];
+    let mut write = || {
+        vault.begin(Area::Home, &scratch, LENGTH as u64)?;
+        for at in (0..LENGTH).step_by(PART) {
+            let part = &mut part[..PART.min(LENGTH - at)];
+            part.iter_mut()
+                .enumerate()
+                .for_each(|(i, b)| *b = pattern(at + i));
+            vault.put(at as u64, part)?;
+        }
+        vault.commit()
     };
-    let is = |got: Option<([u8; 64], usize)>, want: &[u8]| {
-        got.is_some_and(|(file, len)| &file[..len] == want)
-    };
-    let motd = b"The Keep holds. Rook stands watch.\n";
-    expect(is(ask(OP_READ, b"motd", b"")?, motd), "reading the motd")?;
-    let text = b"written, read back and deleted";
-    expect(ask(OP_WRITE, b"scratch", text)?.is_some(), "writing a file")?;
-    expect(is(ask(OP_READ, b"scratch", b"")?, text), "reading it back")?;
-    expect(ask(OP_DELETE, b"scratch", b"")?.is_some(), "deleting it")?;
-    expect(ask(OP_READ, b"scratch", b"")?.is_none(), "it is gone")?;
-    let _ = user::log("vault: read, wrote and deleted a file");
+    expect(write().is_ok(), "writing a file of 100,000 bytes")?;
+    let file = vault
+        .find(Area::Home, &scratch)
+        .map_err(|_| "finding the file")?;
+    expect(
+        file.length == LENGTH as u64,
+        "the file is as long as it was",
+    )?;
+    for at in (0..LENGTH).step_by(PART) {
+        let length = vault
+            .read(&file, at as u64, &mut part)
+            .map_err(|_| "reading it back")?;
+        let same = (at..).zip(&part[..length]).all(|(at, &b)| b == pattern(at));
+        expect(length == PART.min(LENGTH - at) && same, "it reads the same")?;
+    }
+
+    let free = vault.info().map_err(|_| "asking for the free space")?.free;
+    expect(vault.remove(Area::Home, &scratch).is_ok(), "removing it")?;
+    expect(
+        vault.find(Area::Home, &scratch) == Err(files::Error::NotFound),
+        "it is gone",
+    )?;
+    expect(
+        vault
+            .info()
+            .is_ok_and(|info| info.free >= free + LENGTH as u64),
+        "its space is free again",
+    )?;
+    expect(
+        vault.find(Area::Ledger, &motd) == Err(files::Error::NotAllowed)
+            && vault.save(Area::Keys, &motd, b"") == Err(files::Error::NotAllowed),
+        "other programs' files are out of reach",
+    )?;
+    let _ = user::log("vault: read a file, and wrote and removed one of 100,000 bytes");
     Ok(())
 }

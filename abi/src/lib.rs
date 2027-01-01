@@ -81,9 +81,11 @@ pub mod call {
     /// names, swapping it into its second (B) image and starting it with
     /// `arg`. Needs that Writ. Raphael calls it once a Great Seal verifies.
     pub const UPDATE: u64 = 15;
-    /// PRINT(handle, address, length): write text to the VGA console at the
-    /// cursor (see `console`). Needs a Console Writ, so only the task the
-    /// Keep gave the screen to can put words on it.
+    /// PRINT(handle, address, length): write text on the screen at the
+    /// cursor (see `console`), and return the screen's size in characters:
+    /// its columns in the high 32 bits, its rows in the low. Needs a Console
+    /// Writ, so only the task the Keep gave the screen to can put words on
+    /// it.
     pub const PRINT: u64 = 16;
     /// READ_SEAL(handle, offset, address, length): copy part of the Great
     /// Seal that came with the update an Update Writ at `handle` names.
@@ -200,6 +202,15 @@ pub mod status {
     pub const fn code(status: u64) -> u64 {
         status & 0xffff_ffff
     }
+}
+
+/// The badges the Keep puts on each program's Ask Writs, so that whoever it
+/// asks knows who that is.
+pub mod badge {
+    pub const SHELL: u64 = 1;
+    pub const RAPHAEL: u64 = 2;
+    pub const GABRIEL: u64 = 3;
+    pub const CHECK: u64 = 4;
 }
 
 /// The one argument a program starts with: its role in the low byte, and

@@ -97,15 +97,19 @@ pub fn draw(f: impl FnOnce(&mut Pen)) {
 }
 
 /// Write bytes to the text console at the cursor, as `abi::console` says.
-/// This is what the `print` system call drives.
-pub fn console_write(bytes: &[u8]) {
+/// Returns how many columns and rows the screen has. This is what the
+/// `print` system call drives.
+pub fn console_write(bytes: &[u8]) -> (usize, usize) {
+    let mut size = (0, 0);
     draw(|pen| {
         pen.cursor(false);
         for &b in bytes {
             pen.type_byte(b);
         }
         pen.cursor(true);
+        size = (pen.cols(), pen.rows());
     });
+    size
 }
 
 /// The screen and the picture on it, while drawing.
