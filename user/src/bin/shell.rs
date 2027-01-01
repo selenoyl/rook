@@ -1,138 +1,252 @@
-//! A tiny interactive shell: Rook's first way to talk back. It reads the
-//! keyboard through a PS/2 driver, echoes to the VGA console, and runs a
-//! handful of commands that exercise the Keep — the cryptography, a
-//! Drawbridge handshake, a Great Seal, the random source. Everything it
-//! needs is device-free beyond the keyboard and the screen, so it is what
-//! the GRUB ISO boots into on a plain PC or VM.
+//! The shell: where a person talks to Rook. It reads the keyboard through a
+//! PS/2 driver, draws on the screen, and runs a handful of commands that
+//! put the Keep through its paces. It needs no disk and no network card, so
+//! it is what the GRUB ISO boots into on a plain PC or VM.
 //!
-//! The Keep seeds his capability table at boot:
+//! It is an ordinary ring-3 task, and if it falls Michael brings it back:
+//! `crash` shows that.
+//!
+//! The Keep seeds its capability table at boot:
 //!   handle 0  an I/O Writ for the PS/2 keyboard ports
+//!   handle 1  a Console Writ, for the screen
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
+use core::fmt::Write;
 use seal::{Approval, Kind, Manifest, RoundTable, SeatKeys, image_hash, verify_image};
-use user::ps2::Keyboard;
+use user::abi::console::{DARK_GRAY, GOLD, GOLD_DARK, LIGHT_GRAY, LIGHT_GREEN, LIGHT_RED, WHITE};
+use user::console::Console;
+use user::ps2::{Key, Keyboard};
 
-/// Handle of the I/O Writ for the keyboard.
 const KEYBOARD: u64 = 0;
+const SCREEN: Console = Console::new(1);
 
-const WELCOME: &str = "Rook - the Keep stands. You are at the console.\n\
-                       Type 'help' for commands.\n\n";
+const TICKS_PER_SECOND: u64 = 100;
+
+/// Print a line to the screen.
+macro_rules! say {
+    ($($arg:tt)*) => { let _ = writeln!({ SCREEN }, $($arg)*); };
+}
 
 user::program!(main);
 
-fn main(_: u64) -> ! {
-    let mut kbd = Keyboard::new(KEYBOARD);
-    user::print("\x0c"); // clear the boot banner
-    user::print(WELCOME);
-    prompt();
+/// `falls` is how many times Michael has had to bring the shell back.
+fn main(falls: u64) -> ! {
+    if falls == 0 {
+        SCREEN.colored(WHITE, "The Keep stands. You are at the console.\n");
+    } else {
+        SCREEN.colored(LIGHT_GREEN, "Michael brought the shell back.");
+        SCREEN.color(DARK_GRAY);
+        say!("  It has fallen {falls} time(s); the Keep never stopped.");
+    }
+    SCREEN.colored(DARK_GRAY, "Type 'help' for commands.\n\n");
 
-    let mut line = [0u8; 120];
-    let mut len = 0usize;
+    let mut keyboard = Keyboard::new(KEYBOARD);
+    let mut history = History::new();
     loop {
-        let Some(ch) = kbd.poll() else {
-            let _ = user::sleep(1); // nothing waiting; yield the CPU
+        SCREEN.colored(GOLD, "rook> ");
+        SCREEN.color(WHITE);
+        let line = read_line(&mut keyboard, &history);
+        SCREEN.colored(LIGHT_GRAY, "\n");
+        history.add(line);
+        run(line.text());
+    }
+}
+
+/// The longest command line.
+const MAX_LINE: usize = 120;
+
+#[derive(Clone, Copy)]
+struct Line {
+    bytes: [u8; MAX_LINE],
+    len: usize,
+}
+
+impl Line {
+    const EMPTY: Line = Line {
+        bytes: [0; MAX_LINE],
+        len: 0,
+    };
+
+    fn text(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len])
+            .unwrap_or("")
+            .trim()
+    }
+}
+
+/// The last few lines typed, newest first.
+struct History {
+    lines: [Line; 16],
+    len: usize,
+}
+
+impl History {
+    fn new() -> History {
+        History {
+            lines: [Line::EMPTY; 16],
+            len: 0,
+        }
+    }
+
+    fn add(&mut self, line: Line) {
+        if line.text().is_empty() || (self.len > 0 && self.lines[0].text() == line.text()) {
+            return;
+        }
+        self.lines.rotate_right(1);
+        self.lines[0] = line;
+        self.len = (self.len + 1).min(self.lines.len());
+    }
+}
+
+/// Read a line, echoing it. Backspace erases, the up and down arrows go
+/// through the history, Ctrl-C drops the line and Ctrl-L clears the screen.
+fn read_line(keyboard: &mut Keyboard, history: &History) -> Line {
+    let mut line = Line::EMPTY;
+    // How far back in the history we are; 0 is the new line.
+    let mut back = 0;
+    loop {
+        let Some(key) = keyboard.poll() else {
+            let _ = user::sleep(1);
             continue;
         };
-        match ch {
-            b'\n' => {
-                user::print("\n");
-                run(&line[..len]);
-                len = 0;
-                prompt();
+        match key {
+            Key::Enter => return line,
+            Key::Char(c) if line.len < MAX_LINE => {
+                line.bytes[line.len] = c;
+                line.len += 1;
+                let _ = SCREEN.bytes(&[c]);
             }
-            0x08 => {
-                if len > 0 {
-                    len -= 1;
-                    user::print("\x08"); // erase the last character
-                }
+            Key::Backspace if line.len > 0 => {
+                line.len -= 1;
+                SCREEN.erase(1);
             }
-            0x20..=0x7e if len < line.len() => {
-                line[len] = ch;
-                len += 1;
-                echo(ch);
+            Key::Up | Key::Down => {
+                back = match key {
+                    Key::Up => (back + 1).min(history.len),
+                    _ => back.saturating_sub(1),
+                };
+                SCREEN.erase(line.len);
+                line = match back {
+                    0 => Line::EMPTY,
+                    n => history.lines[n - 1],
+                };
+                let _ = SCREEN.bytes(&line.bytes[..line.len]);
+            }
+            Key::Ctrl(b'c') => {
+                SCREEN.colored(DARK_GRAY, "^C");
+                return Line::EMPTY;
+            }
+            Key::Ctrl(b'l') => {
+                SCREEN.clear();
+                return Line::EMPTY;
             }
             _ => {}
         }
     }
 }
 
-fn prompt() {
-    user::print("rook> ");
-}
-
-fn echo(ch: u8) {
-    let one = [ch];
-    user::print(core::str::from_utf8(&one).unwrap_or(""));
-}
+const COMMANDS: [(&str, &str); 10] = [
+    ("help", "this list"),
+    ("about", "what Rook is"),
+    (
+        "crypto",
+        "check the cryptography against its official vectors",
+    ),
+    ("drawbridge", "run a post-quantum handshake"),
+    ("seal", "have a Round Table seal an update, and check it"),
+    ("rand", "draw random bytes from the Keep"),
+    ("uptime", "how long the Keep has stood"),
+    ("echo TEXT", "print TEXT back"),
+    ("crash", "bring the shell down, and watch Michael heal it"),
+    ("clear", "clear the screen"),
+];
 
 /// Run one command line.
-fn run(line_bytes: &[u8]) {
-    let line = core::str::from_utf8(line_bytes).unwrap_or("").trim();
-    if line.is_empty() {
-        return;
-    }
-    let (cmd, rest) = match line.find(' ') {
-        Some(i) => (&line[..i], line[i + 1..].trim_start()),
-        None => (line, ""),
-    };
-    match cmd {
+fn run(line: &str) {
+    let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
+    match command {
+        "" => {}
         "help" => help(),
-        "about" => user::scrln!(
-            "Rook: a from-scratch, security-first microkernel OS. \
-             No external crates; the Keep is under 10,000 lines of Rust."
-        ),
-        "crypto" => user::scrln!(
-            "crypto: {}",
-            yes_no(
+        "about" => about(),
+        "crypto" => {
+            SCREEN.colored(DARK_GRAY, "checking...\n");
+            verdict(
                 crypto::self_test(),
-                "SHA-2/3, ChaCha20-Poly1305, X25519, Ed25519, ML-KEM-1024, ML-DSA-87, SLH-DSA verified",
-            )
-        ),
-        "drawbridge" => user::scrln!(
-            "drawbridge: {}",
-            yes_no(
-                drawbridge::self_test(),
-                "post-quantum handshake and sealed channel verified",
-            )
+                "SHA-2, SHA-3, ChaCha20-Poly1305, X25519, Ed25519,\n\
+                 ML-KEM-1024, ML-DSA-87 and SLH-DSA match their vectors",
+            );
+        }
+        "drawbridge" => verdict(
+            drawbridge::self_test(),
+            "both ends proved who they are and agreed on a key",
         ),
         "seal" => seal_demo(),
         "rand" => rand_demo(),
-        "ticks" => user::scrln!("ticks since boot: {} (100 per second)", user::now()),
-        "echo" => user::scrln!("{rest}"),
-        "clear" => user::print("\x0c"),
-        _ => user::scrln!("unknown command: {cmd}  (try 'help')"),
+        "uptime" => uptime(),
+        "echo" => {
+            say!("{}", rest.trim_start());
+        }
+        "crash" => {
+            SCREEN.colored(LIGHT_RED, "The shell is going down.\n");
+            user::sys::crash();
+        }
+        "clear" => SCREEN.clear(),
+        _ => {
+            SCREEN.colored(LIGHT_RED, "no such command: ");
+            SCREEN.color(LIGHT_GRAY);
+            say!("{command}  (try 'help')");
+        }
     }
 }
 
-fn yes_no(ok: bool, good: &'static str) -> &'static str {
-    if ok { good } else { "a check FAILED" }
+/// Say whether a check passed, and if so, what that shows.
+fn verdict(ok: bool, good: &str) {
+    if ok {
+        SCREEN.colored(LIGHT_GREEN, "ok  ");
+        SCREEN.color(LIGHT_GRAY);
+        say!("{good}");
+    } else {
+        SCREEN.colored(LIGHT_RED, "FAILED\n");
+    }
 }
 
 fn help() {
-    user::print(
-        "commands:\n\
-         \x20 help        this list\n\
-         \x20 about       what Rook is\n\
-         \x20 crypto      run the cryptography self-check\n\
-         \x20 drawbridge  run a Drawbridge handshake\n\
-         \x20 seal        verify a Great Seal (a Round Table's k-of-n)\n\
-         \x20 rand        draw random bytes from the Keep\n\
-         \x20 ticks       uptime, in timer ticks\n\
-         \x20 echo TEXT   print TEXT back\n\
-         \x20 clear       clear the screen\n",
+    for (command, what) in COMMANDS {
+        SCREEN.color(GOLD_DARK);
+        let _ = write!({ SCREEN }, "  {command:<12}");
+        SCREEN.color(LIGHT_GRAY);
+        say!("{what}");
+    }
+    SCREEN.colored(
+        DARK_GRAY,
+        "  Up and Down recall lines, Ctrl-C drops one, Ctrl-L clears.\n",
     );
 }
 
-/// Build a two-seat Round Table, sign an image manifest with one seat, and
-/// verify the Great Seal — the same check Raphael makes before an update.
+fn about() {
+    say!(
+        "Rook is an operating system written from scratch in Rust, security first.\n\
+         The Keep, its kernel, stays small; drivers, storage and this shell are\n\
+         ordinary programs that can do only what the Keep gave them a Writ for.\n\
+         This shell holds two: the keyboard and the screen."
+    );
+    SCREEN.colored(
+        DARK_GRAY,
+        "Experimental, and not audited. Designed by Ryan Raikes.\n",
+    );
+}
+
+/// Have one seat of a throwaway Round Table sign a manifest, and verify the
+/// Great Seal: the check Raphael makes before an update.
 fn seal_demo() {
+    SCREEN.colored(DARK_GRAY, "signing...\n");
     let one = SeatKeys::from_secret(&[0xc1; 32]);
     let two = SeatKeys::from_secret(&[0xc2; 32]);
     let Some(table) = RoundTable::new(1, 1, &[one.public(), two.public()]) else {
-        user::scrln!("seal: could not build the Round Table");
+        verdict(false, "");
         return;
     };
     let hash = image_hash(b"rook console demo image");
@@ -145,25 +259,30 @@ fn seal_demo() {
     };
     let sig = one.approve(&manifest);
     let approvals = [Approval { seat: 0, sig: &sig }];
-    let ok = verify_image(&table, &manifest, &hash, &approvals, user::now(), 0).is_ok();
-    user::scrln!(
-        "seal: {}",
-        yes_no(ok, "the Round Table's seal verifies (Ed25519 + SLH-DSA)")
+    let other = image_hash(b"some other image");
+    let now = user::now();
+    verdict(
+        verify_image(&table, &manifest, &hash, &approvals, now, 0).is_ok()
+            && verify_image(&table, &manifest, &other, &approvals, now, 0).is_err(),
+        "the seal holds for its image, and for no other",
     );
 }
 
-/// Draw sixteen random bytes from the Keep's CSPRNG and show them.
+/// Show sixteen random bytes from the Keep's CSPRNG.
 fn rand_demo() {
-    let mut buf = [0u8; 16];
-    if user::random(&mut buf).is_err() {
-        user::scrln!("rand: the Keep refused");
+    let mut bytes = [0u8; 16];
+    if user::random(&mut bytes).is_err() {
+        verdict(false, "");
         return;
     }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 32];
-    for (i, &b) in buf.iter().enumerate() {
-        out[2 * i] = HEX[usize::from(b >> 4)];
-        out[2 * i + 1] = HEX[usize::from(b & 0x0f)];
+    for byte in bytes {
+        let _ = write!({ SCREEN }, "{byte:02x}");
     }
-    user::scrln!("rand: {}", core::str::from_utf8(&out).unwrap_or(""));
+    say!("");
+}
+
+fn uptime() {
+    let seconds = user::now() / TICKS_PER_SECOND;
+    let (hours, minutes) = (seconds / 3600, seconds / 60 % 60);
+    say!("{hours}h {minutes:02}m {:02}s", seconds % 60);
 }

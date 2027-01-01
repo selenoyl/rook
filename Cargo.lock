@@ -4,29 +4,29 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "courier"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crypto",
 ]
 
 [[package]]
 name = "crypto"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "drawbridge"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crypto",
 ]
 
 [[package]]
 name = "keep"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "abi",
  "crypto",
@@ -34,18 +34,18 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "seal"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crypto",
 ]
 
 [[package]]
 name = "signet"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crypto",
  "drawbridge",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "user"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "abi",
  "courier",
@@ -66,4 +66,4 @@ dependencies = [
 
 [[package]]
 name = "vault"
-version = "0.8.0"
+version = "0.9.0"

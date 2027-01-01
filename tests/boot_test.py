@@ -6,11 +6,13 @@ Usage: boot_test.py KERNEL
 Each case boots the Keep with a kernel command line, waits for it to exit
 QEMU through the isa-debug-exit device, and checks the exit status and
 the serial log. QEMU exits with (code << 1) | 1: 33 means the Keep
-reported success, 35 that it stopped on a failure.
+reported success, 35 that it stopped on a failure. As many cases run at
+once as there are CPUs.
 """
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 TIMEOUT = 30
 PASSED, STOPPED = 33, 35
@@ -51,6 +53,7 @@ CASES = [
             "[gabriel] gabriel: DHCP offer of 10.0.2.15, IPv4/UDP datagrams round-trip",
             "[gabriel] gabriel: network card sends and receives on a real link",
             "[keep] user: gabriel carried traffic on a real link",
+            "[check] writs: the screen, devices, restarts and updates are all refused without one",
             "[check] all checks passed",
             "the ring-3 test program ran its checks and exited with 0",
             "[keep] user: ring 3 works",
@@ -100,18 +103,28 @@ CASES = [
         ],
     ),
     (
-        "Raphael verifies a Great Seal and live-updates the ward (A/B swap)",
+        "Raphael swaps the ward into a new image the Round Table sealed",
         "selftest test=update",
         PASSED,
         [
-            "[check] ward: version 1 running",
-            "[check] ward: standing by for a verified update",
-            "[raphael] raphael: the Round Table's seal verifies (Ed25519 + SLH-DSA, k of n)",
-            "[raphael] raphael: a tampered seal is refused",
-            "[raphael] raphael: seal verified, update applied; the ward will come up anew",
-            "[check] ward: version 2 running",
-            "[check] ward: the verified update is live",
-            "[keep] update: the ward runs its updated image; the A/B swap holds",
+            "[ward] version 1 running, standing by for an update",
+            "[raphael] the Round Table sealed this very image (Ed25519 + SLH-DSA, 2 of 3 seats)",
+            "[raphael] the same seal with one bit changed is refused",
+            "[raphael] update applied; the ward comes up anew",
+            "[ward] version 2 running: new code, sealed by the Round Table",
+            # Version 1 was blocked on this endpoint when it was swapped out.
+            "[ward] heard both messages, in order, where version 1 was waiting",
+            "[keep] update: the ward runs its sealed new version",
+        ],
+    ),
+    (
+        "Raphael refuses an image the seal is not for, and the ward is untouched",
+        "selftest test=unsealed",
+        PASSED,
+        [
+            "[ward] version 1 running, standing by for an update",
+            "[raphael] REFUSED: the seal is for a different image; the ward stays as it is",
+            "[keep] update: the unsealed image never ran, and the ward is untouched",
         ],
     ),
     (
@@ -194,7 +207,8 @@ def run(kernel, cmdline, log):
     # the storage service has a disk to drive.
     disk = os.path.join(os.path.dirname(os.path.abspath(kernel)), "disk.img")
     if os.path.exists(disk):
-        command += ["-drive", f"file={disk},format=raw,if=ide"]
+        # A snapshot, so the cases can share the image and none changes it.
+        command += ["-drive", f"file={disk},format=raw,if=ide,snapshot=on"]
     try:
         proc = subprocess.run(command, timeout=TIMEOUT)
         status = proc.returncode
@@ -211,10 +225,12 @@ def main():
     log_dir = os.path.join(os.path.dirname(os.path.abspath(kernel)), "test-logs")
     os.makedirs(log_dir, exist_ok=True)
 
+    logs = [os.path.join(log_dir, f"case{i}.log") for i in range(len(CASES))]
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        runs = list(pool.map(lambda case, log: run(kernel, case[1], log), CASES, logs))
+
     failures = 0
-    for i, (name, cmdline, want_status, want_lines) in enumerate(CASES):
-        log = os.path.join(log_dir, f"case{i}.log")
-        status, output = run(kernel, cmdline, log)
+    for (name, _, want_status, want_lines), log, (status, output) in zip(CASES, logs, runs):
         problems = []
         if status is None:
             problems.append(f"timed out after {TIMEOUT}s")

@@ -1,13 +1,14 @@
 # Rook: build, run and test the Keep and its user programs.
 #   make          build build/keep.bin
 #   make run      boot it in a QEMU window (serial log in this terminal)
-#   make test     lints, review checks and boot tests
+#   make test     lints, review checks, and every test in QEMU
 #   make screen   boot headless and save the screen to build/screen.png
 #   make iso      build a bootable GRUB ISO (build/rook.iso) for a real VM
 #   make run-iso  boot that ISO in QEMU through BIOS + GRUB (serial here)
 
 KERNEL   := target/x86_64-unknown-none/release/keep
 USER_DIR := target/x86_64-unknown-none/release
+HOST     := x86_64-unknown-linux-gnu
 IMAGE    := build/keep.bin
 DISK     := build/disk.img
 ISO      := build/rook.iso
@@ -15,13 +16,16 @@ QEMU     := qemu-system-x86_64 -cpu max -m 128M -no-reboot
 DRIVE    := -drive file=$(DISK),format=raw,if=ide
 NET      := -netdev user,id=n0 -device ne2k_isa,netdev=n0
 
-.PHONY: all build user run test check screen iso run-iso disk clean FORCE
+.PHONY: all build user run test boot-test net-test shell-test check screen iso run-iso disk clean FORCE
 
 all: build
 
-# The user programs are built first: the Keep embeds their ELF images.
+# The user programs are built first: the Keep embeds their ELF images. Then
+# the development Round Table seals the ward's new version, for Raphael.
 user:
 	cargo build --release -p user
+	cargo run --quiet --release -p seal --example great_seal --target $(HOST) -- \
+		$(USER_DIR)/ward $(USER_DIR)/ward.seal
 
 # The boot image is a flat binary of the ELF file, starting at 1 MiB; its
 # Multiboot header says where everything goes. The ELF file keeps the
@@ -46,19 +50,29 @@ run: build $(DISK)
 check:
 	cargo fmt --check
 	cargo clippy --release -- -D warnings
-	cargo test -p courier -p crypto -p drawbridge -p net -p seal -p signet -p vault --target x86_64-unknown-linux-gnu
+	cargo clippy --release -p seal --example great_seal --target $(HOST) -- -D warnings
+	cargo test -p courier -p crypto -p drawbridge -p net -p seal -p signet -p vault --target $(HOST)
 	python3 tools/check.py
 
+# The three QEMU suites don't depend on each other, so they run together.
 test: build check $(DISK)
+	$(MAKE) --no-print-directory -j3 --output-sync=target boot-test net-test shell-test
+
+boot-test:
 	python3 tests/boot_test.py $(IMAGE)
+
+net-test:
 	python3 tests/net_test.py $(IMAGE)
+
+shell-test:
+	python3 tests/shell_test.py $(IMAGE)
 
 screen: build $(DISK)
 	python3 tools/screenshot.py $(IMAGE) build/screen.png
 
 # A bootable GRUB ISO: GRUB loads the Keep as a Multiboot kernel and boots
-# it in "console" mode (no disk or NIC assumed). Boots on a real BIOS VM —
-# Hyper-V Gen 1, VirtualBox — or bare metal, not only QEMU's -kernel.
+# the shell (no disk or NIC assumed). For a BIOS VM such as Hyper-V Gen 1 or
+# VirtualBox, or a PC; not only QEMU's -kernel.
 iso: $(ISO)
 
 $(ISO): build tools/grub.cfg

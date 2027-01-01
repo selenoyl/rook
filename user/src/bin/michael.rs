@@ -27,8 +27,10 @@ const ROUND: u64 = 50;
 user::program!(main);
 
 fn main(arg: u64) -> ! {
-    if arg == michael::HEAL {
-        heal_ward();
+    match arg {
+        michael::HEAL => heal_ward(),
+        michael::GUARD => guard_ward(),
+        _ => {}
     }
     let _ = user::log("supervisor, standing watch");
 
@@ -87,6 +89,28 @@ fn heal_ward() -> ! {
             }
             _ => {
                 let _ = user::sleep(ROUND);
+            }
+        }
+    }
+}
+
+/// Guard mode: watch a ward for good and restart it every time it falls,
+/// telling it how often that has happened. Handles as in heal mode. This is
+/// how the shell comes back when it crashes.
+fn guard_ward() -> ! {
+    const WARD: u64 = 0;
+    const RESTART: u64 = 1;
+    /// Between looks, and so also the least time between two restarts.
+    const LOOK: u64 = 25;
+    let _ = user::log("supervisor, standing guard over the console");
+    let mut falls: u64 = 0;
+    loop {
+        let _ = user::sleep(LOOK);
+        if user::watch(WARD).is_ok_and(|s| status::kind(s) != status::ALIVE) {
+            falls = falls.saturating_add(1);
+            user::logln!("the console fell; restarting it (restart {falls})");
+            if user::restart(RESTART, falls).is_err() {
+                let _ = user::log("the Keep would not restart the console");
             }
         }
     }

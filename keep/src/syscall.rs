@@ -15,7 +15,9 @@ use crate::arch::cpu;
 use crate::arch::paging::AddressSpace;
 use crate::arch::task::{Context, SyscallFrame};
 use crate::sched;
-use abi::{Error, MAX_IO_WORDS, MAX_LOG, MAX_PRINT, MAX_RANDOM, MAX_SLEEP, call};
+use abi::{
+    Error, HASH_LEN, MAX_IO_WORDS, MAX_LOG, MAX_PRINT, MAX_RANDOM, MAX_READ_SEAL, MAX_SLEEP, call,
+};
 
 /// Handle one system call and return the task to run next: the caller
 /// again for a call that just returns a value, or another task for one
@@ -78,7 +80,15 @@ pub fn handle(frame: SyscallFrame) -> Context {
             frame.context()
         }
         call::PRINT => {
-            frame.set_result(print(args[0], args[1]));
+            frame.set_result(print(args[0], args[1], args[2]));
+            frame.context()
+        }
+        call::READ_SEAL => {
+            frame.set_result(read_seal(args[0], args[1], args[2], args[3]));
+            frame.context()
+        }
+        call::MEASURE => {
+            frame.set_result(measure(args[0], args[1]));
             frame.context()
         }
         _ => {
@@ -115,9 +125,13 @@ fn log(address: u64, length: u64) -> u64 {
     0
 }
 
-/// PRINT: write the task's text to the VGA console at the cursor. Like
-/// LOG, but to the screen the interactive shell draws on.
-fn print(address: u64, length: u64) -> u64 {
+/// PRINT: write the task's text to the VGA console at the cursor, if it
+/// holds a Console Writ. What the screen says is what a person trusts, so
+/// no other task may write there.
+fn print(handle: u64, address: u64, length: u64) -> u64 {
+    if !sched::console_allows(handle) {
+        return Error::BadCapability.to_raw();
+    }
     if length == 0 {
         return 0;
     }
@@ -274,15 +288,53 @@ fn restart(handle: u64, arg: u64) -> u64 {
 /// is the caller itself (a task cannot re-image itself out from under the
 /// running syscall).
 fn update(handle: u64, arg: u64) -> u64 {
-    let Some((slot, space_root, entry, stack_top)) = sched::update_recipe(handle) else {
+    let Some(new) = sched::update_recipe(handle) else {
         return Error::BadCapability.to_raw();
     };
-    if sched::is_current(slot) {
+    if sched::is_current(new.slot) {
         return Error::BadArgument.to_raw();
     }
-    if sched::reimage(slot, space_root, entry, stack_top, arg) {
+    if sched::reimage(new.slot, new.space_root, new.entry, new.stack_top, arg) {
         0
     } else {
         Error::BadArgument.to_raw()
     }
+}
+
+/// READ_SEAL: copy part of the seal that came with an update to the holder
+/// of its Update Writ. Returns how many bytes were copied.
+fn read_seal(handle: u64, offset: u64, address: u64, length: u64) -> u64 {
+    let Some(new) = sched::update_recipe(handle) else {
+        return Error::BadCapability.to_raw();
+    };
+    if length > MAX_READ_SEAL {
+        return Error::TooLong.to_raw();
+    }
+    let rest = usize::try_from(offset)
+        .ok()
+        .and_then(|offset| new.seal.get(offset..))
+        .unwrap_or(&[]);
+    let part = &rest[..rest.len().min(length as usize)];
+    if part.is_empty() {
+        return 0;
+    }
+    if !AddressSpace::current().user_range_writable(address, part.len() as u64) {
+        return Error::BadAddress.to_raw();
+    }
+    cpu::copy_to_user(address, part);
+    part.len() as u64
+}
+
+/// MEASURE: tell the holder of an Update Writ the hash of the image that
+/// Writ would swap in. The Keep took it from the bytes it loaded, so a seal
+/// checked against it is a seal on the code that will run.
+fn measure(handle: u64, address: u64) -> u64 {
+    let Some(new) = sched::update_recipe(handle) else {
+        return Error::BadCapability.to_raw();
+    };
+    if !AddressSpace::current().user_range_writable(address, HASH_LEN as u64) {
+        return Error::BadAddress.to_raw();
+    }
+    cpu::copy_to_user(address, &new.image_hash);
+    0
 }

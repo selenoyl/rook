@@ -1,98 +1,123 @@
-//! Raphael, the healer: the angel that applies verified updates. He takes
-//! an update's **Great Seal** — a Round Table's k-of-n hybrid signatures
-//! over the image — verifies it, and only then applies it, swapping the
-//! ward into its new image through an Update Writ the Keep granted.
+//! Raphael, the healer: the angel that applies updates, and only those the
+//! Round Table sealed.
 //!
-//! The security property this stands on: no code is ever applied unless
-//! enough of the Round Table signed it. Raphael checks that here, in ring
-//! 3, with the `seal` crate; the Keep provides only the mechanism (the A/B
-//! swap), gated by the capability.
+//! An update is an image and the Great Seal that came with it: signatures
+//! from enough of the Table's seats, each with both an Ed25519 and an
+//! SLH-DSA key. Raphael asks the Keep for the hash of the image it holds,
+//! reads the seal, and checks that the Table sealed that hash. Only then
+//! does he swap the ward into the new image.
 //!
-//! Honest simplifications of the demo, called out so they are not mistaken
-//! for the real thing: the Round Table and the signed manifest are built
-//! here rather than arriving from offline seats over the network, and the
-//! manifest's payload hash is a fixed stand-in rather than the hash of the
-//! bytes actually in the B image. What is genuine is the verification — the
-//! Ed25519 + SLH-DSA seat signatures must check, and a tampered seal is
-//! refused before anything is applied.
+//! What this rests on: the Keep measured the same bytes it loaded, so the
+//! code that was checked is the code that runs. Raphael holds only the
+//! Table's public keys, so he can recognize a seal but never make one. The
+//! Keep takes his word for it: he alone holds the Update Writ, and the Keep
+//! itself does not check seals.
+//!
+//! Not here yet: an update that arrives over the network (this one is built
+//! into the Keep's image), and a version counter that survives a reboot.
 //!
 //! The Keep seeds his capability table at boot:
-//!   handle 0  an Update Writ for the ward (apply its B image)
+//!   handle 0  an Update Writ for the ward
+//!   handle 1  send to the ward
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
-use seal::{Approval, Kind, Manifest, RoundTable, SeatKeys, image_hash, verify_image};
-use user::abi::check;
+use seal::bundle::{Bundle, bundle_len};
+use seal::{Approval, RoundTable, SealError, SeatApproval, verify_image};
+use user::abi::raphael::REFUSED;
+use user::round_table::round_table;
 
-/// Handle of the Update Writ for the ward.
 const UPDATE: u64 = 0;
+const TO_WARD: u64 = 1;
 
-/// Two Round Table seats, from fixed secrets (a real Table's seats live on
-/// separate offline devices; here they are known so the demo is reproducible).
-const SEAT_ONE: [u8; 32] = [0xA1; 32];
-const SEAT_TWO: [u8; 32] = [0xA2; 32];
+/// The version of the ward now running; an update may not go below it.
+const RUNNING_VERSION: u64 = 1;
+/// How many approvals he reads: as many as the Table has seats.
+const MAX_APPROVALS: usize = 3;
 
 user::program!(main);
 
 fn main(_: u64) -> ! {
-    let _ = user::log("raphael, the healer: an update has arrived for the ward");
+    let _ = user::log("the healer: an update has arrived for the ward");
+    match consider() {
+        Ok(()) => user::exit(0),
+        Err(why) => {
+            user::logln!("REFUSED: {why}; the ward stays as it is");
+            user::exit(REFUSED)
+        }
+    }
+}
 
-    // The Round Table: two seats, one signature required (k-of-n, k < n so a
-    // lost seat never locks everyone out).
-    let one = SeatKeys::from_secret(&SEAT_ONE);
-    let two = SeatKeys::from_secret(&SEAT_TWO);
-    let Some(table) = RoundTable::new(1, 1, &[one.public(), two.public()]) else {
-        let _ = user::log("raphael: the Round Table is malformed");
-        user::exit(1);
+/// Check the update and apply it, or say why not.
+fn consider() -> Result<(), &'static str> {
+    let table = round_table().ok_or("the Round Table is malformed")?;
+    let image = user::measure(UPDATE).map_err(|_| "the Keep would not measure the image")?;
+
+    let mut bytes = [0u8; bundle_len(MAX_APPROVALS)];
+    let len = user::read_seal(UPDATE, &mut bytes).map_err(|_| "the seal could not be read")?;
+    let bundle = Bundle::read(&bytes[..len]).ok_or("the seal is malformed")?;
+
+    verify(&table, &bundle, &image, false).map_err(|e| match e {
+        SealError::HashMismatch => "the seal is for a different image",
+        SealError::NotEnoughSeats => "too few of the Round Table signed it",
+        SealError::Rollback => "it is older than what is running",
+        SealError::Expired => "its seal has expired",
+        _ => "its seal does not verify",
+    })?;
+    let _ = user::log("the Round Table sealed this very image (Ed25519 + SLH-DSA, 2 of 3 seats)");
+
+    // A check that always said yes would look just like that. So make sure
+    // the same seal with one bit changed is refused.
+    if verify(&table, &bundle, &image, true).is_ok() {
+        return Err("a forged seal passed too, so the check is worthless");
+    }
+    let _ = user::log("the same seal with one bit changed is refused");
+
+    user::update(UPDATE, 0).map_err(|_| "the Keep would not apply it")?;
+    let _ = user::log("update applied; the ward comes up anew");
+
+    // Word for the new version. The second message waits until it is ready.
+    for word in 1..=2 {
+        user::send(TO_WARD, [word, 0, 0, 0]).map_err(|_| "the new version can't be reached")?;
+    }
+    Ok(())
+}
+
+/// Verify a seal over the image with hash `image`; if `forge`, with one bit
+/// of each signature changed first.
+fn verify(
+    table: &RoundTable,
+    bundle: &Bundle,
+    image: &[u8; 32],
+    forge: bool,
+) -> Result<(), SealError> {
+    let mut sigs: [Option<(usize, SeatApproval)>; MAX_APPROVALS] = [const { None }; _];
+    let mut count = 0;
+    for (slot, (seat, mut sig)) in sigs.iter_mut().zip(bundle.approvals()) {
+        if forge {
+            sig.slhdsa_sig[0] ^= 1;
+        }
+        *slot = Some((seat, sig));
+        count += 1;
+    }
+    let Some((_, spare)) = &sigs[0] else {
+        return Err(SealError::NotEnoughSeats);
     };
-
-    // The update manifest, and a seat's Great Seal over it. In a deployment
-    // the seats sign offline and the seal travels with the image; here one
-    // seat signs so Raphael has a real seal to verify.
-    let hash = image_hash(b"rook ward image, version 2");
-    let manifest = Manifest {
-        kind: Kind::Image,
-        payload_hash: hash,
-        version: 1,
-        table_version: 1,
-        expiry: u64::MAX,
-    };
-    let seal = one.approve(&manifest);
-    let now = user::now();
-
-    // The seal must verify against the Round Table, or nothing is applied.
-    let approvals = [Approval {
-        seat: 0,
-        sig: &seal,
-    }];
-    if verify_image(&table, &manifest, &hash, &approvals, now, 0).is_err() {
-        let _ = user::log("raphael: the update's seal did NOT verify; refusing it");
-        user::exit(1);
-    }
-    let _ = user::log("raphael: the Round Table's seal verifies (Ed25519 + SLH-DSA, k of n)");
-
-    // A tampered seal must be refused — the whole point is that no unsigned
-    // code is ever trusted. Flip one byte of the signature and confirm.
-    let mut forged = seal.clone();
-    forged.slhdsa_sig[0] ^= 1;
-    let forged_approvals = [Approval {
-        seat: 0,
-        sig: &forged,
-    }];
-    if verify_image(&table, &manifest, &hash, &forged_approvals, now, 0).is_ok() {
-        let _ = user::log("raphael: a tampered seal was accepted — refusing to trust it");
-        user::exit(1);
-    }
-    let _ = user::log("raphael: a tampered seal is refused");
-
-    // Verified. Apply the update through the Update Writ: the Keep swaps the
-    // ward into its new (B) image. Version 2 rides above the low byte.
-    if user::update(UPDATE, check::WARD | (2 << 8)).is_err() {
-        let _ = user::log("raphael: could not apply the verified update");
-        user::exit(1);
-    }
-    let _ = user::log("raphael: seal verified, update applied; the ward will come up anew");
-    user::exit(0)
+    let approvals: [Approval; MAX_APPROVALS] = core::array::from_fn(|i| match &sigs[i] {
+        Some((seat, sig)) => Approval { seat: *seat, sig },
+        None => Approval {
+            seat: 0,
+            sig: spare,
+        },
+    });
+    verify_image(
+        table,
+        &bundle.manifest,
+        image,
+        &approvals[..count],
+        user::now(),
+        RUNNING_VERSION,
+    )
 }

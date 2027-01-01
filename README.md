@@ -484,7 +484,7 @@ are still to be shaken out.
 | `net/` | Packet framing: Ethernet, ARP, IPv4 and UDP, parsed and built under the Gatehouse rules. No `unsafe` |
 | `vault/` | The Vault filesystem over a `BlockDevice` trait, host-tested. No `unsafe` |
 | `tools/mkvault.py` | Builds a raw disk image holding a Vault filesystem |
-| `keep/assets/`, `tools/shadow_art.py` | Rufus (the Rook logo) and the ROOK wordmark as block art, and the tool that redraws the logo from `logo-grid.txt` |
+| `assets/` | The Rook crest, and Rufus, the watchman |
 | `UNSAFE.md` | Every unsafe use, and why it is sound |
 | `tools/check.py` | Review checks: unsafe only in the low-level modules and listed in UNSAFE.md; the Keep under 10,000 lines |
 | `tests/boot_test.py` | Headless boot tests |

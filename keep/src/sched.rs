@@ -83,18 +83,30 @@ pub enum Writ {
     /// The right to live-update task `slot`: swap it into `space_root`, a
     /// second image of its program built and loaded at boot (the A/B "B"
     /// slot). Like a Restart Writ it carries the recipe — the new entry and
-    /// stack — and only the Keep reads these fields. Raphael holds one and
-    /// applies it once it has verified the update's Great Seal.
-    Update {
-        slot: usize,
-        space_root: u64,
-        entry: u64,
-        stack_top: u64,
-    },
+    /// stack — and only the Keep reads these fields. Raphael holds one. He
+    /// may ask the Keep through it for the hash of the image it would swap
+    /// in and for the seal that came with that image, and applies it once
+    /// the seal verifies for that hash.
+    Update(UpdateRecipe),
     /// The right to drive a device: I/O ports `[base, base + count)`. The
     /// Keep's microkernel keeps drivers in ring 3, so a driver task holds
     /// one of these for exactly its device's registers and nothing else.
     Io { base: u16, count: u16 },
+    /// The right to write on the screen's text console.
+    Console,
+}
+
+/// What an Update Writ carries.
+#[derive(Clone, Copy)]
+pub struct UpdateRecipe {
+    pub slot: usize,
+    pub space_root: u64,
+    pub entry: u64,
+    pub stack_top: u64,
+    /// The hash of the image that was loaded into `space_root`.
+    pub image_hash: [u8; abi::HASH_LEN],
+    /// The Great Seal the image came with: untrusted until verified.
+    pub seal: &'static [u8],
 }
 
 /// A FIFO of tasks waiting on an endpoint, linked through `Task::wait_next`
@@ -223,6 +235,37 @@ impl Scheduler {
             },
         };
         (rest, Some(head))
+    }
+
+    /// Take `slot` out of the wait queue it is blocked in, if any, keeping
+    /// the others in order. A task that is given a fresh start must leave
+    /// the queue first: a stale entry would hand the next message to a task
+    /// that isn't waiting for it, and lose whoever is queued behind.
+    fn leave_queue(&mut self, slot: usize) {
+        let (endpoint, sending) = match self.task(slot).map(|t| t.state) {
+            Some(State::BlockedSend(endpoint)) => (endpoint, true),
+            Some(State::BlockedRecv(endpoint)) => (endpoint, false),
+            _ => return,
+        };
+        let Some(mut old) = self.endpoints.get(endpoint).map(|e| match sending {
+            true => e.senders,
+            false => e.receivers,
+        }) else {
+            return;
+        };
+        let mut kept = Waiters::EMPTY;
+        while let (rest, Some(waiting)) = self.dequeue(old) {
+            old = rest;
+            if waiting != slot {
+                kept = self.enqueue(kept, waiting);
+            }
+        }
+        if let Some(e) = self.endpoints.get_mut(endpoint) {
+            match sending {
+                true => e.senders = kept,
+                false => e.receivers = kept,
+            }
+        }
     }
 
     /// Save the interrupted task's registers and pick the next task,
@@ -463,7 +506,7 @@ pub fn restart(slot: usize, entry: u64, stack_top: u64, arg: u64) -> bool {
 /// boot — and start it afresh at `entry` on a new stack with `arg`, keeping
 /// its Writs. This is the A/B swap behind a live update: the old image's
 /// space is left intact, so the task could be switched back to it. The task
-/// must not be running (it may be ready, sleeping or ended).
+/// must not be running (it may be ready, sleeping, blocked or ended).
 pub fn reimage(slot: usize, space_root: u64, entry: u64, stack_top: u64, arg: u64) -> bool {
     SCHEDULER
         .with(|s| reset_task(s, slot, space_root, entry, stack_top, arg))
@@ -484,6 +527,7 @@ fn reset_task(
     arg: u64,
 ) -> Option<()> {
     let context = Context::reenter_user(slot, entry, stack_top, arg)?;
+    s.leave_queue(slot);
     let task = s.task(slot)?;
     *task = Task {
         name: task.name,
@@ -610,23 +654,22 @@ pub fn restart_recipe(handle: u64) -> Option<(usize, u64, u64, u64, &'static [u8
 }
 
 /// The A/B recipe named by an Update Writ the running task holds at
-/// `handle`: the target slot and the space to swap it into. None if the
-/// handle holds no Update Writ, so the syscall can refuse.
-pub fn update_recipe(handle: u64) -> Option<(usize, u64, u64, u64)> {
+/// `handle`. None if the handle holds no Update Writ, so the syscall can
+/// refuse.
+pub fn update_recipe(handle: u64) -> Option<UpdateRecipe> {
     SCHEDULER
-        .with(|s| {
-            let cur = s.current;
-            match s.cap(cur, handle) {
-                Some(Writ::Update {
-                    slot,
-                    space_root,
-                    entry,
-                    stack_top,
-                }) => Some((slot, space_root, entry, stack_top)),
-                _ => None,
-            }
+        .with(|s| match s.cap(s.current, handle) {
+            Some(Writ::Update(recipe)) => Some(recipe),
+            _ => None,
         })
         .flatten()
+}
+
+/// Whether the running task holds a Console Writ at `handle`.
+pub fn console_allows(handle: u64) -> bool {
+    SCHEDULER
+        .with(|s| matches!(s.cap(s.current, handle), Some(Writ::Console)))
+        .unwrap_or(false)
 }
 
 /// Whether `slot` is the task now running — used to refuse an operation a

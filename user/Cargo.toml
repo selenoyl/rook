@@ -1,6 +1,6 @@
 [package]
 name = "user"
-description = "Rook's first user programs: Michael, and the test program check"
+description = "Rook's user programs: the angels, the Vault, the shell and the tests"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -40,6 +40,11 @@ bench = false
 
 [[bin]]
 name = "raphael"
+test = false
+bench = false
+
+[[bin]]
+name = "ward"
 test = false
 bench = false
 

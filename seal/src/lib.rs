@@ -29,6 +29,8 @@ use crypto::{
     slhdsa_keygen, slhdsa_sign, slhdsa_verify, verify as ed25519_verify,
 };
 
+pub mod bundle;
+
 const ED_PUB: usize = 32;
 const ED_SIG: usize = 64;
 const SLHDSA_PUB: usize = 32;

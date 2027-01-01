@@ -12,8 +12,10 @@
 pub mod sys;
 
 pub mod ata;
+pub mod console;
 pub mod ne2000;
 pub mod ps2;
+pub mod round_table;
 
 pub use abi;
 pub use abi::Error;
@@ -62,44 +64,6 @@ pub fn logf(args: fmt::Arguments) -> Result<(), Refused> {
 #[macro_export]
 macro_rules! logln {
     ($($arg:tt)*) => { let _ = $crate::logf(format_args!($($arg)*)); };
-}
-
-/// Write text to the VGA console — the screen — the way `log` writes to the
-/// serial log. Sent in chunks no larger than the Keep's PRINT buffer, so
-/// any length is fine. Control bytes the console honours: `\n` newline,
-/// `\r` carriage return, 0x08 backspace, 0x0c clear-screen.
-pub fn print(s: &str) {
-    for chunk in s.as_bytes().chunks(abi::MAX_PRINT as usize) {
-        let _ = sys::call(
-            call::PRINT,
-            [chunk.as_ptr() as u64, chunk.len() as u64, 0, 0],
-        );
-    }
-}
-
-/// Print a formatted line to the screen, ending it with a newline. Used
-/// through the `scrln!` macro.
-pub fn scrlnf(args: fmt::Arguments) {
-    let mut line = Line {
-        bytes: [0; abi::MAX_LOG as usize],
-        len: 0,
-    };
-    let _ = line.write_fmt(args);
-    if line.len < line.bytes.len() {
-        line.bytes[line.len] = b'\n';
-        line.len += 1;
-    }
-    let _ = sys::call(
-        call::PRINT,
-        [line.bytes.as_ptr() as u64, line.len as u64, 0, 0],
-    );
-}
-
-/// Print a formatted line to the VGA console, like `logln!` but to the
-/// screen.
-#[macro_export]
-macro_rules! scrln {
-    ($($arg:tt)*) => { $crate::scrlnf(format_args!($($arg)*)); };
 }
 
 /// LOG with any address and length, valid or not.
@@ -163,6 +127,36 @@ pub fn restart(handle: u64, arg: u64) -> Result<(), Refused> {
 /// verified the update's Great Seal first. Refused without the Writ.
 pub fn update(handle: u64, arg: u64) -> Result<(), Refused> {
     abi::result(sys::call(call::UPDATE, [handle, arg, 0, 0])).map(|_| ())
+}
+
+/// The hash of the image that the Update Writ at `handle` would swap in, as
+/// the Keep measured it when it loaded it.
+pub fn measure(handle: u64) -> Result<[u8; abi::HASH_LEN], Refused> {
+    let mut hash = [0u8; abi::HASH_LEN];
+    abi::result(sys::call(
+        call::MEASURE,
+        [handle, hash.as_mut_ptr() as u64, 0, 0],
+    ))?;
+    Ok(hash)
+}
+
+/// Read the Great Seal that came with the update the Update Writ at
+/// `handle` names. Returns its length; one longer than `out` is cut short.
+pub fn read_seal(handle: u64, out: &mut [u8]) -> Result<usize, Refused> {
+    let mut len = 0;
+    while len < out.len() {
+        let part = &mut out[len..];
+        let room = part.len().min(abi::MAX_READ_SEAL as usize);
+        let copied = abi::result(sys::call(
+            call::READ_SEAL,
+            [handle, len as u64, part.as_mut_ptr() as u64, room as u64],
+        ))?;
+        if copied == 0 {
+            break;
+        }
+        len += copied as usize;
+    }
+    Ok(len)
 }
 
 /// Read one byte from a device register through an I/O Writ.

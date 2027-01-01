@@ -6,8 +6,9 @@
 //! replaces the boot page tables with the Keep's own, loads the first
 //! user programs, raises the walls between ring 0 and ring 3, and starts
 //! the timer. Then the boot thread becomes the idle task and the
-//! scheduler runs everything: Michael the supervisor, and the ring-3 test
-//! program. Message passing and Writs come next.
+//! scheduler runs everything else, in ring 3. What that is depends on the
+//! command line: the self-check with its services, the shell, the network
+//! demo, or one of the tests.
 
 #![no_std]
 #![no_main]
@@ -33,7 +34,7 @@ mod user;
 use bootinfo::BootInfo;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use frames::{Frames, Range};
-use sched::{Outcome, Writ};
+use sched::{Outcome, UpdateRecipe, Writ};
 
 /// The two endpoints the Keep sets aside to connect the supervisor and
 /// the task it watches: one for requests, one for replies.
@@ -43,6 +44,9 @@ const REPLY_EP: usize = 1;
 /// The endpoints a task uses to ask the Vault for a file and hear back.
 const VAULT_REQUEST_EP: usize = 2;
 const VAULT_REPLY_EP: usize = 3;
+
+/// Where the ward of the live-update test waits for word from Raphael.
+const WARD_EP: usize = 4;
 
 /// The primary ATA bus's I/O ports (0x1F0..0x1F8), which the Vault's I/O
 /// Writ covers so the storage service can drive the disk from ring 3.
@@ -203,25 +207,38 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
 
     // Live update (test=update): Raphael verifies an update's Great Seal and
     // then swaps the running ward from its A image into a second one loaded
-    // at boot (A/B), with nothing allocated after boot.
-    if boot.value("test") == Some("update")
-        && let (Some(ward_b), Some(raphael)) = (booted.ward_b.as_ref(), booted.raphael.as_ref())
-    {
-        run_update_test(&booted.check, ward_b, raphael, tick_counts);
+    // at boot (A/B), with nothing allocated after boot. With test=unsealed
+    // the image is not the one the seal is for, and he must refuse it.
+    if let (Some(update), Some(raphael)) = (booted.update.as_ref(), booted.raphael.as_ref()) {
+        run_update_test(&booted.check, update, raphael, tick_counts);
     }
 
     // The interactive console (the GRUB ISO boots here): a shell on the
-    // keyboard and the VGA screen. It gets an I/O Writ for the keyboard
-    // ports and nothing else; the Keep then idles while it runs.
+    // keyboard and the screen, with Writs for those two and nothing else,
+    // and Michael to bring it back if it ever falls.
     if let Some(shell) = booted.shell.as_ref() {
+        banner::draw_header();
+        arch::vga::start_console(banner::BELOW_HEADER);
         let task = spawn_user(
             "shell",
             shell,
             0,
-            &[Writ::Io {
-                base: KBD_IO_BASE,
-                count: KBD_IO_COUNT,
-            }],
+            &[
+                Writ::Io {
+                    base: KBD_IO_BASE,
+                    count: KBD_IO_COUNT,
+                },
+                Writ::Console,
+            ],
+        );
+        spawn_user(
+            "michael",
+            &booted.michael,
+            abi::michael::GUARD,
+            &[
+                Writ::Task { slot: task },
+                restart_writ(task, shell, programs::SHELL),
+            ],
         );
         arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);
         kprintln!("[keep] sched: timer on, {TICKS_PER_SECOND} ticks a second");
@@ -393,14 +410,21 @@ struct Booted {
     check: user::Program,
     vault: user::Program,
     gabriel: user::Program,
-    /// A second address space holding the ward's image, loaded at boot only
-    /// for the live-update demo: the "B" slot an update swaps the ward into,
-    /// since nothing can be allocated once the frame allocator is sealed.
-    ward_b: Option<user::Program>,
+    /// The ward's next version, for the live-update tests: the "B" slot an
+    /// update swaps the ward into. It is loaded at boot, since nothing can
+    /// be allocated once the frame allocator is sealed.
+    update: Option<Update>,
     /// Raphael, the healer, loaded only for the live-update demo.
     raphael: Option<user::Program>,
     /// The interactive shell, loaded only for the console/ISO boot.
     shell: Option<user::Program>,
+}
+
+/// An update waiting to be applied: its program, loaded into an address
+/// space of its own, and the hash of the image that came from.
+struct Update {
+    program: user::Program,
+    image_hash: [u8; abi::HASH_LEN],
 }
 
 /// Replace the boot page tables with the Keep's own, load the user
@@ -445,14 +469,20 @@ fn setup_memory(boot: &BootInfo, apic: u64) -> Booted {
     let check = load_program("check", programs::CHECK, &kernel.space, &mut frames);
     let vault = load_program("vault", programs::VAULT, &kernel.space, &mut frames);
     let gabriel = load_program("gabriel", programs::GABRIEL, &kernel.space, &mut frames);
-    // For the live-update demo, load — while the allocator is still open —
-    // a second copy of the ward's image (the A/B "B" slot the update swaps
-    // into) and Raphael, the healer who verifies the update and applies it.
-    let updating = boot.value("test") == Some("update");
-    let ward_b =
-        updating.then(|| load_program("check", programs::CHECK, &kernel.space, &mut frames));
-    let raphael =
-        updating.then(|| load_program("raphael", programs::RAPHAEL, &kernel.space, &mut frames));
+    // For the live-update tests, load — while the allocator is still open —
+    // the ward's next version and Raphael, who decides whether it may run.
+    let new_image = match boot.value("test") {
+        Some("update") => Some(programs::WARD),
+        Some("unsealed") => Some(programs::CHECK),
+        _ => None,
+    };
+    let update = new_image.map(|image| Update {
+        program: load_program("ward", image, &kernel.space, &mut frames),
+        image_hash: crypto::sha3_256(image),
+    });
+    let raphael = update
+        .is_some()
+        .then(|| load_program("raphael", programs::RAPHAEL, &kernel.space, &mut frames));
     // The interactive console, loaded only when asked for (the GRUB ISO).
     let shell = boot
         .has_word("shell")
@@ -477,7 +507,7 @@ fn setup_memory(boot: &BootInfo, apic: u64) -> Booted {
         check,
         vault,
         gabriel,
-        ward_b,
+        update,
         raphael,
         shell,
     }
@@ -548,6 +578,18 @@ fn spawn_user(name: &'static str, program: &user::Program, arg: u64, caps: &[Wri
             kprintln!("[keep] sched: no free slot for task {name}; stopping");
             fail_closed();
         }
+    }
+}
+
+/// The right to restart the task in `slot`, which runs `program`, loaded
+/// from `image`.
+fn restart_writ(slot: usize, program: &user::Program, image: &'static [u8]) -> Writ {
+    Writ::Restart {
+        slot,
+        entry: program.entry,
+        stack_top: program.stack_top,
+        space_root: program.space.root(),
+        image,
     }
 }
 
@@ -740,13 +782,7 @@ fn run_supervise_test(check: &user::Program, michael: &user::Program, tick_count
         abi::michael::HEAL,
         &[
             Writ::Task { slot: angel },
-            Writ::Restart {
-                slot: angel,
-                entry: check.entry,
-                stack_top: check.stack_top,
-                space_root: check.space.root(),
-                image: programs::CHECK,
-            },
+            restart_writ(angel, check, programs::CHECK),
         ],
     );
     arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);
@@ -772,51 +808,67 @@ fn run_supervise_test(check: &user::Program, michael: &user::Program, tick_count
     }
 }
 
-/// Live update, driven by Raphael: the ward runs its A image (version 1)
-/// and stands by; Raphael verifies the update's Great Seal and, through an
-/// Update Writ, swaps the ward into a second image loaded at boot (B,
-/// version 2), allocating nothing. The ward comes up on the new image and
-/// exits cleanly. No code is applied unless the Round Table's seal checks.
+/// Live update, driven by Raphael. The ward runs its A image and waits on
+/// an endpoint. Raphael asks the Keep for the hash of the new image and for
+/// the seal it came with, and only if the Round Table sealed that hash does
+/// he swap the ward into it. The new version then hears from Raphael at the
+/// same endpoint and exits. If the seal is for another image, Raphael must
+/// refuse and the ward must stay as it was.
 fn run_update_test(
-    ward_a: &user::Program,
-    ward_b: &user::Program,
+    ward: &user::Program,
+    update: &Update,
     raphael: &user::Program,
     tick_counts: u32,
 ) -> ! {
-    let ward = spawn_user("check", ward_a, abi::check::WARD | (1 << 8), &[]);
-    // Raphael holds one Update Writ: the right to swap the ward into its B
-    // image, and the recipe to do it. He applies it only after the seal
-    // verifies; he does his own crypto, so the ward has time to run first.
-    spawn_user(
+    let endpoint = |send: bool| Writ::Endpoint {
+        endpoint: WARD_EP,
+        send,
+        recv: !send,
+        badge: 0,
+    };
+    let ward = spawn_user("ward", ward, abi::check::WARD, &[endpoint(false)]);
+    let raphael = spawn_user(
         "raphael",
         raphael,
         0,
-        &[Writ::Update {
-            slot: ward,
-            space_root: ward_b.space.root(),
-            entry: ward_b.entry,
-            stack_top: ward_b.stack_top,
-        }],
+        &[
+            Writ::Update(UpdateRecipe {
+                slot: ward,
+                space_root: update.program.space.root(),
+                entry: update.program.entry,
+                stack_top: update.program.stack_top,
+                image_hash: update.image_hash,
+                seal: programs::WARD_SEAL,
+            }),
+            endpoint(true),
+        ],
     );
     arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);
     kprintln!("[keep] sched: timer on, {TICKS_PER_SECOND} ticks a second");
 
-    let outcome = loop {
+    let sealed = update.image_hash == crypto::sha3_256(programs::WARD);
+    let passed = loop {
         arch::cpu::wait_for_interrupt();
-        if let Some(outcome) = sched::outcome(ward) {
-            break outcome;
+        match (sched::outcome(ward), sched::outcome(raphael)) {
+            (Some(ended), _) => break sealed && ended == Outcome::Exited(0),
+            (None, Some(ended)) if ended != Outcome::Exited(0) => {
+                break !sealed && ended == Outcome::Exited(abi::raphael::REFUSED);
+            }
+            _ => {}
         }
     };
-    match outcome {
-        Outcome::Exited(0) => {
-            kprintln!("[keep] update: the ward runs its updated image; the A/B swap holds");
-            arch::qemu::exit(arch::qemu::EXIT_SUCCESS);
+    match (passed, sealed) {
+        (true, true) => kprintln!("[keep] update: the ward runs its sealed new version"),
+        (true, false) => {
+            kprintln!("[keep] update: the unsealed image never ran, and the ward is untouched")
         }
-        _ => {
-            kprintln!("[keep] update: the ward did not come up on its new image; stopping");
-            arch::qemu::exit(arch::qemu::EXIT_FAILURE);
-        }
+        (false, _) => kprintln!("[keep] update: the update went wrong; stopping"),
     }
+    arch::qemu::exit(if passed {
+        arch::qemu::EXIT_SUCCESS
+    } else {
+        arch::qemu::EXIT_FAILURE
+    });
 }
 
 /// The kernel-task-stack test: recurse until the task's stack runs out.

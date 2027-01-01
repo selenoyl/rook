@@ -20,5 +20,11 @@ pub const GABRIEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gabriel.elf
 /// raphael: the healer, who applies verified updates.
 pub const RAPHAEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raphael.elf"));
 
+/// ward: the next version of the ward in the live-update test.
+pub const WARD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ward.elf"));
+
+/// The Great Seal over WARD, made by the Round Table at build time.
+pub const WARD_SEAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ward.seal"));
+
 /// shell: the interactive console.
 pub const SHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shell.elf"));

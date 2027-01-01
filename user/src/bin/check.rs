@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use drawbridge::{Identity, Initiator, InitiatorDone, MSG2_LEN};
 use user::Error;
 use user::abi::{MAX_LOG, check};
+use user::console::Console;
 use user::demo_identity::{MICHAEL_SECRET, ephemeral};
 
 const TO_SUPERVISOR: u64 = 0;
@@ -41,7 +42,7 @@ fn main(arg: u64) -> ! {
             user::sys::crash();
         }
         check::RESTART => restart_demo(arg >> 8),
-        check::WARD => ward_demo(arg >> 8),
+        check::WARD => old_ward(),
         _ => {}
     }
     // Console mode (a GRUB boot on a plain machine) skips the Vault, which
@@ -81,23 +82,16 @@ fn restart_demo(generation: u64) -> ! {
     user::exit(0)
 }
 
-/// The ward of the live-update demo. Version 1 announces itself and waits
-/// to be updated; when Raphael swaps in the new image the Keep re-enters
-/// this program at a higher version, which announces the update is live and
-/// exits. Both versions are this same program — the honest simplification
-/// is that the "new" image differs only by the version in its argument; a
-/// real update would carry different code into the B address space.
-fn ward_demo(version: u64) -> ! {
-    user::logln!("ward: version {version} running");
-    if version >= 2 {
-        let _ = user::log("ward: the verified update is live");
-        user::exit(0);
-    }
-    // Version 1: stand by in its own address space until the update lands.
-    let _ = user::log("ward: standing by for a verified update");
-    loop {
-        let _ = user::sleep(50);
-    }
+/// The first version of the ward in the live-update test. It waits on its
+/// endpoint for word from Raphael, but he sends none until he has swapped
+/// the ward for its next version, `ward`. So hearing anything here means
+/// the update didn't happen.
+fn old_ward() -> ! {
+    const FROM_RAPHAEL: u64 = 0;
+    let _ = user::log("version 1 running, standing by for an update");
+    let _ = user::recv(FROM_RAPHAEL);
+    let _ = user::log("version 1 is still running after the update");
+    user::exit(1)
 }
 
 fn expect(ok: bool, name: &'static str) -> Result<(), &'static str> {
@@ -213,6 +207,26 @@ fn run_checks(use_vault: bool) -> Result<(), &'static str> {
         refused(user::restart(ABSENT_HANDLE, 0), Error::BadCapability),
         "restart without a Restart Writ is refused",
     )?;
+    // Nor can it swap in new code, look into an update, or write on the
+    // screen, where a person might believe it.
+    expect(
+        refused(user::update(ABSENT_HANDLE, 0), Error::BadCapability)
+            && refused(user::measure(ABSENT_HANDLE), Error::BadCapability)
+            && refused(
+                user::read_seal(ABSENT_HANDLE, &mut [0; 16]),
+                Error::BadCapability,
+            ),
+        "updating without an Update Writ is refused",
+    )?;
+    expect(
+        refused(
+            Console::new(ABSENT_HANDLE).bytes(b"Rook is broken"),
+            Error::BadCapability,
+        ),
+        "writing on the screen without a Console Writ is refused",
+    )?;
+    let _ =
+        user::log("writs: the screen, devices, restarts and updates are all refused without one");
 
     // Message passing, for real: run a Drawbridge handshake with the
     // supervisor over the two endpoints, then trade a sealed message.

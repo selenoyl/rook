@@ -65,11 +65,45 @@ pub mod call {
     /// names, swapping it into its second (B) image and starting it with
     /// `arg`. Needs that Writ. Raphael calls it once a Great Seal verifies.
     pub const UPDATE: u64 = 14;
-    /// PRINT(address, length): write text to the VGA console at the cursor.
-    /// Needs no Writ — like LOG, but to the screen rather than the serial
-    /// log; the interactive shell draws with it.
+    /// PRINT(handle, address, length): write text to the VGA console at the
+    /// cursor (see `console`). Needs a Console Writ, so only the task the
+    /// Keep gave the screen to can put words on it.
     pub const PRINT: u64 = 15;
+    /// READ_SEAL(handle, offset, address, length): copy part of the Great
+    /// Seal that came with the update an Update Writ at `handle` names.
+    /// Returns how many bytes it copied, 0 past the end.
+    pub const READ_SEAL: u64 = 16;
+    /// MEASURE(handle, address): write the SHA3-256 hash of the very image
+    /// an Update Writ at `handle` would swap in, 32 bytes, to `address`.
+    pub const MEASURE: u64 = 17;
 }
+
+/// What the text console makes of the bytes PRINT sends it. Printable
+/// ASCII is drawn, `\n` and `\r` move the cursor, these do as they say,
+/// and anything else is ignored.
+pub mod console {
+    /// Erase the character before the cursor.
+    pub const BACKSPACE: u8 = 0x08;
+    /// Clear the screen.
+    pub const CLEAR: u8 = 0x0c;
+    /// Add one of the 16 colors to this to draw what follows in it.
+    pub const COLOR: u8 = 0x10;
+
+    // The colors Rook's screens use. The golds are the crest's.
+    pub const GOLD_DEEP: u8 = 0x1;
+    pub const GOLD_DARK: u8 = 0x2;
+    pub const GOLD: u8 = 0x3;
+    pub const LIGHT_GRAY: u8 = 0x7;
+    pub const DARK_GRAY: u8 = 0x8;
+    pub const LIGHT_GREEN: u8 = 0xa;
+    pub const LIGHT_RED: u8 = 0xc;
+    pub const WHITE: u8 = 0xf;
+}
+
+/// The most bytes one `READ_SEAL` call copies, bounding the Keep's buffer.
+pub const MAX_READ_SEAL: u64 = 512;
+/// The length of the hash `MEASURE` writes.
+pub const HASH_LEN: usize = 32;
 
 /// The most bytes one `PRINT` call writes, bounding the Keep's buffer.
 pub const MAX_PRINT: u64 = 256;
@@ -156,9 +190,8 @@ pub mod check {
     /// generation 0. The generation rides in the argument above the low
     /// byte (`RESTART | generation << 8`).
     pub const RESTART: u64 = 2;
-    /// The ward of a live-update demo: log its version (carried above the
-    /// low byte, `WARD | version << 8`) and, at version 1, wait to be
-    /// updated; at version 2 and up — the image swapped in — exit cleanly.
+    /// The ward of the live-update test: wait on an endpoint to be updated.
+    /// Its next version is a different program, `ward`.
     pub const WARD: u64 = 3;
     /// Like `CALLS`, but skip the parts that need real devices — the Vault's
     /// disk above all — so the self-check runs on hardware that has none.
@@ -174,6 +207,9 @@ pub mod michael {
     /// Heal mode: watch a ward and, when it falls, restart it through a
     /// Restart Writ until it recovers.
     pub const HEAL: u64 = 1;
+    /// Guard mode: watch a ward for good, restarting it through a Restart
+    /// Writ every time it falls. Its argument is how often it has fallen.
+    pub const GUARD: u64 = 2;
 }
 
 /// Roles for `gabriel`, the network messenger, chosen with the task's
@@ -188,4 +224,10 @@ pub mod gabriel {
     /// Dial another Rook over a point-to-point link: the Drawbridge
     /// initiator, then a Courier exchange.
     pub const CLIENT: u64 = 2;
+}
+
+/// Exit codes of `raphael`, who applies updates.
+pub mod raphael {
+    /// The update was not sealed by the Round Table, so it was not applied.
+    pub const REFUSED: u64 = 2;
 }

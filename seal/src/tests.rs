@@ -356,3 +356,79 @@ fn malformed_tables_are_refused() {
     // A sound 2-of-3 is accepted.
     assert!(RoundTable::new(1, 2, s).is_some());
 }
+
+fn sealed_bytes() -> Vec<u8> {
+    let f = fixture();
+    let approvals = [
+        Approval {
+            seat: 0,
+            sig: &f.a0,
+        },
+        Approval {
+            seat: 2,
+            sig: &f.a2,
+        },
+    ];
+    let mut bytes = vec![0u8; bundle::bundle_len(2)];
+    let len = bundle::write_bundle(&f.manifest, &approvals, &mut bytes);
+    assert_eq!(len, Some(bytes.len()));
+    bytes
+}
+
+/// Read a bundle and verify it over the fixture's image, as Raphael does.
+fn check_bytes(bytes: &[u8]) -> Option<Result<(), SealError>> {
+    let f = fixture();
+    let read = bundle::Bundle::read(bytes)?;
+    let sigs: Vec<_> = read.approvals().collect();
+    let approvals: Vec<_> = sigs
+        .iter()
+        .map(|(seat, sig)| Approval { seat: *seat, sig })
+        .collect();
+    Some(verify_image(
+        &f.table,
+        &read.manifest,
+        &f.img,
+        &approvals,
+        NOW,
+        IMG_VERSION,
+    ))
+}
+
+#[test]
+fn a_seal_survives_the_trip_as_bytes() {
+    assert_eq!(check_bytes(&sealed_bytes()), Some(Ok(())));
+}
+
+#[test]
+fn a_bundle_of_the_wrong_shape_is_not_read() {
+    let good = sealed_bytes();
+    for len in [0, 1, 8, 64, 65, good.len() - 1] {
+        assert!(check_bytes(&good[..len]).is_none(), "{len} bytes");
+    }
+    let mut long = good.clone();
+    long.push(0);
+    assert!(check_bytes(&long).is_none());
+    for count in [0, 1, 3, 255] {
+        let mut lies = good.clone();
+        lies[64] = count;
+        assert!(check_bytes(&lies).is_none(), "claims {count} approvals");
+    }
+    let mut magic = good;
+    magic[0] ^= 1;
+    assert!(check_bytes(&magic).is_none());
+}
+
+#[test]
+fn a_changed_bundle_never_verifies() {
+    let good = sealed_bytes();
+    // One byte in each field: version, table, expiry, hash, seat, both
+    // signatures of the first approval, and the last byte of the second.
+    for at in [8, 16, 24, 32, 65, 66, 130, good.len() - 1] {
+        let mut bad = good.clone();
+        bad[at] ^= 1;
+        assert!(
+            matches!(check_bytes(&bad), Some(Err(_))),
+            "byte {at} changed and the seal still verified"
+        );
+    }
+}

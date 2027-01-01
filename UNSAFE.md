@@ -56,7 +56,9 @@ disagree, so adding an `unsafe` use means adding (or updating) a row.
 | `keep/src/arch/vga.rs` | `put` | 1 | Volatile write to the text buffer | Row and column are bounds-checked, so the write stays inside the 80x25 buffer, mapped by the window. |
 | `keep/src/arch/vga.rs` | `get` | 1 | Volatile read of one text cell, for scrolling | Callers pass row < HEIGHT and col < WIDTH, so the read stays inside the 80x25 buffer, mapped by the window. |
 | `keep/src/arch/vga.rs` | `set_color` | 1 | Write one entry of the VGA DAC color table | Selects an entry and sets its red, green and blue; only changes how a color looks. |
-| `keep/src/arch/vga.rs` | `hide_cursor` | 1 | Write the VGA CRT controller | Register 0x0A only turns the text cursor off. |
+| `keep/src/arch/vga.rs` | `write_register` | 1 | Write one register of the VGA's sequencer, graphics or CRT controller | Called only in this module, with those controllers' own port pairs. They decide how the screen is drawn and which part of video memory shows at 0xA0000. |
+| `keep/src/arch/vga.rs` | `narrow_cells` | 1 | Pick the 25 MHz dot clock and clear the sideways shift, for cells 8 dots wide | Fixed VGA ports; changes display timing and nothing else. |
+| `keep/src/arch/vga.rs` | `load_glyphs` | 2 | Volatile writes of glyphs into the VGA's font, and reads to check them | A glyph's place is its one-byte code times 32, plus a row under 16: inside the 8 KiB font, which the function has just switched in at 0xA0000, mapped by the window. |
 | `user/src/sys.rs` | `program!` | 1 | `#[unsafe(no_mangle)]` on the program's `_start` | The Keep starts the program by jumping to its ELF entry, which the linker places at `_start`. |
 | `user/src/sys.rs` | `call` | 1 | `int 0x80` into the Keep | Enters the syscall gate; the Keep reads the registers, returns the result in rax and leaves the rest, and runs on its own stack. |
 | `user/src/sys.rs` | `send`, `recv` | 2 | `int 0x80` to send or receive a message | As for `call`, but the message words travel in rsi, rdx, r10 and r8: send passes them in, recv takes them out. The Keep runs on its own stack and may run other tasks before returning. |
