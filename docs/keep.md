@@ -1,0 +1,163 @@
+<sub>[Rook](../README.md) · [The Keep](keep.md) · [Security](security.md) · [Services](services.md) · [Building and booting](building.md)</sub>
+
+# The Keep
+
+The Keep is Rook's microkernel. Only scheduling, memory, interrupts and
+message passing run with full privilege. Everything else, drivers included,
+is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
+
+## Booting
+
+- Boots as a Multiboot kernel, from GRUB or QEMU. A short assembly
+  trampoline clears .bss, maps the first GiB twice (identity, and the
+  higher half at `0xFFFFFFFF80000000`, where the Keep is linked), turns on
+  long mode, no-execute and paging, and jumps to Rust in the higher half.
+- Logs to the serial port (COM1).
+- Reads the boot loader's memory map, command line and graphics mode.
+  They're parsed under the design's input-handling rules: bounds-checked, no
+  panics, and malformed data is dropped.
+- Moves the legacy 8259 interrupt controllers off the CPU exception
+  vectors and masks them, then installs a GDT with ring-0 and ring-3
+  segments, a TSS, and an IDT: the 32 exception gates plus the timer,
+  yield, system-call and spurious-interrupt gates.
+- Builds a frame allocator from the memory map and its own page tables:
+  - code is read+execute, constants read-only, data and stacks
+    read+write but never executable (write-xor-execute);
+  - the lower half, including the null page, is unmapped;
+  - the page under each stack is left unmapped, so an overflow faults
+    instead of silently overwriting memory;
+  - the local APIC's registers and the screen's memory are mapped uncached;
+  - all RAM is mapped, no-execute, in a window at `0xFFFF800000000000`.
+- Checks the new tables map everything the CPU touches before switching
+  to them, then seals the allocator: the Keep allocates nothing after
+  boot.
+- Calibrates the local APIC timer against the PIT and runs it at 100
+  ticks a second; the scheduler is round robin over a fixed table of 16
+  slots, and the timer preempts the running task every tick.
+
+## Running programs
+
+- **Runs programs in ring 3.** The Keep ships its user programs as separate,
+  unprivileged ELF executables embedded in its image:
+  - a **Gatehouse ELF loader** parses each one as untrusted input and
+    refuses anything malformed — no segment that is both writable and
+    executable, nothing outside user space, nothing misaligned;
+  - each program gets an **address space of its own** that shares the
+    Keep's higher half (so the Keep stays mapped) and has the program's
+    segments and a guard-paged stack in the lower half;
+  - a program reaches the Keep only through **system calls** (`int 0x80`):
+    eighteen of them, listed in `abi/src/lib.rs`. Every argument is
+    checked; a buffer a task names is confirmed to lie in the task's own
+    memory before the Keep reads it, and anything refused comes back as an
+    error, never a fault.
+- **Raises the walls between ring 0 and ring 3**: SMEP (ring 0 can't run
+  ring-3 code), SMAP (ring 0 can't read ring-3 memory except through one
+  checked window), UMIP (ring 3 can't read the descriptor-table
+  registers), and the floating-point unit off (no FP state to leak
+  between tasks).
+- **Isolates faults.** A fault in a user task ends just that task and
+  the Keep carries on; only a fault in the Keep's own code stops the
+  machine. The log names the faulting address, whether it hit a stack
+  guard, and which task was running.
+- **Hands out randomness.** A ChaCha20 CSPRNG, seeded at boot from the
+  CPU's hardware generator (RDSEED, else RDRAND), backs a `random` system
+  call. It rekeys on every draw, so earlier output can't be recovered from
+  a later key. Drawbridge's ephemeral keys are drawn from it.
+
+## Writs and messages
+
+- **Passes messages between tasks**, gated by **Writs** (capabilities):
+  - a task holds a small table of Writs the Keep placed there and names
+    one by a handle; it can't forge one or reach anything it has no Writ
+    for;
+  - tasks meet at **endpoints**. A task with a send Writ and one with a
+    receive Writ rendezvous, and the Keep hands a short message (four
+    words) from one to the other, stamped with the sender's badge;
+  - a **Task Writ** lets one task watch another's state;
+  - an **I/O Writ** grants a task a range of I/O ports, so a driver can
+    run in ring 3 and reach only its own device. The Keep allocates
+    nothing for any of this — the endpoints and wait queues are set aside
+    at boot;
+  - a **Console Writ** lets a task write on the screen. What the screen says
+    is what a person trusts, so nobody else can;
+  - **Restart** and **Update Writs** let one task heal or update another.
+
+## Healing
+
+- **Heals a crashed task.** The Keep can reload a fallen task's program
+  into its *existing* frames and restart it in place, allocating nothing
+  after boot: it re-applies the ELF (re-copying every segment, re-zeroing
+  the stack) and gives the slot a fresh start. A boot test crashes a task,
+  reloads and restarts it, and the next run finds its memory
+  re-initialised — proof the image was reloaded, not merely re-entered.
+  The supervisor drives this through a capability: a **Restart Writ** lets
+  Michael, from ring 3, heal a specific fallen angel and no other; a boot
+  test crashes an angel, has Michael restart it, and watches it recover.
+  In the console boot he guards the shell the same way: type `crash` and
+  watch. **Raphael** swaps a task into a new image by the same means; see
+  [Services](services.md#raphael-sealed-updates).
+
+## The screen
+
+![The boot report](images/boot.png)
+
+- Rook draws in a 1024×768 graphics mode, which GRUB turns on and describes.
+  The description is untrusted input like any other: a mode whose memory
+  would be on top of RAM is refused. QEMU's `-kernel` shortcut offers no
+  graphics mode, so there the Keep turns on QEMU's own adapter.
+- The crest, the name, the motto and the letters are kept as masks of how
+  much of each pixel they cover, which is what makes the edges smooth. The
+  Keep blends them into a picture in its own memory and copies the rows that
+  changed to the display.
+- Where there is no graphics mode, or with `text` on the command line, there
+  is a plain VGA text page, with the crest as custom VGA characters.
+
+## Rules this code follows
+
+- Toolchain pinned to Rust 1.97.0; no external crates.
+- Release profile: `overflow-checks = true`, `panic = "abort"`,
+  `lto = "fat"`, `codegen-units = 1`, `opt-level = 3`.
+- `unsafe` only in `keep/src/arch` and `user/src/sys.rs`. Every block
+  carries a `// SAFETY:` comment, enforced by clippy, and a row in
+  `UNSAFE.md`, enforced by `tools/check.py`. Everything else uses
+  `#![forbid(unsafe_code)]`.
+- The code that reads untrusted input — the boot-info parser and the ELF
+  loader — denies `clippy::indexing_slicing`,
+  `clippy::arithmetic_side_effects`, `unwrap_used` and `expect_used`.
+- Assembly only for boot and interrupt entry. Task switching happens in
+  the interrupt entry path, which restores whichever saved frame the
+  scheduler hands back.
+
+## Where things are
+
+| Path | What it is |
+| --- | --- |
+| `keep/src/main.rs` | Boot sequence, self-checks, the protection attacks, fail-closed policy, supervising the first user tasks |
+| `keep/src/arch/` | Everything low-level: boot assembly, CPU and the ring-0/3 walls, GDT, IDT and entry stubs, page tables, the virtual memory layout, the graphics screen, the local APIC and its timer, the legacy PIC and PIT, saved task and syscall state, the interrupt-safe cell, port I/O, serial, VGA, Multiboot access. One of the two places `unsafe` is allowed |
+| `keep/linker.ld` | Places the Keep in the higher half, each section on its own pages |
+| `keep/src/bootinfo.rs` | Parser for the boot loader's memory map, command line and graphics mode |
+| `keep/src/frames.rs` | The boot-time frame allocator |
+| `keep/src/memory.rs` | Builds the Keep's address space: section permissions, guard pages, task stacks, device registers, the physical window |
+| `keep/src/sched.rs` | The scheduler: kernel and user tasks, address-space and kernel-stack switching, Writs, endpoints and message passing |
+| `keep/src/user.rs` | The Gatehouse ELF loader that builds a user program's address space |
+| `keep/src/syscall.rs` | The system calls, each argument and Writ checked |
+| `keep/src/random.rs` | The ChaCha20 CSPRNG, seeded from the CPU's hardware RNG |
+| `keep/src/programs.rs` | The user programs' ELF images, embedded by `keep/build.rs` |
+| `keep/src/trap.rs` | What to do on each CPU exception |
+| `keep/src/screen.rs` | The screen: letters, art and the text console, in graphics or VGA text |
+| `keep/src/banner.rs` | The start page and the boot report |
+| `abi/` | The system-call interface (call numbers, errors, message and status encodings), shared by the Keep and the user programs |
+| `user/` | Rook's user programs: Michael the supervisor, `check` the ring-3 test program, `vault` the storage service, `gabriel` the messenger, `raphael` the healer, `ward` the update he applies, and `shell` the console; `ata.rs`, `ne2000.rs` and `ps2.rs` in `user/src/` are the ring-3 disk, network and keyboard drivers. `user/src/sys.rs` is the other place `unsafe` is allowed |
+| `crypto/` | Rook's cryptography, from the specs: SHA-2, SHA-3/SHAKE, HMAC, HKDF, ChaCha20-Poly1305, X25519, Ed25519, ML-KEM-1024, ML-DSA-87, SLH-DSA, verified against the official vectors. No `unsafe`, no external crates |
+| `drawbridge/` | Rook's authenticated, encrypted session protocol: a SIGMA-style handshake and a sealed data channel, built on `crypto`. No `unsafe` |
+| `seal/` | The Great Seal: the Round Table policy and k-of-n Ed25519 + SLH-DSA signatures over software updates, built on `crypto`. No `unsafe` |
+| `signet/` | The Signet: MAC and full-signature approvals of sensitive actions from a Knight, built on `crypto` and `drawbridge`. No `unsafe` |
+| `courier/` | Courier: reliable, multi-stream delivery over a lossy datagram link, each packet sealed — the transport that rides inside Drawbridge over UDP. No `unsafe` |
+| `net/` | Packet framing: Ethernet, ARP, IPv4 and UDP, parsed and built under the Gatehouse rules. No `unsafe` |
+| `vault/` | The Vault filesystem over a `BlockDevice` trait, host-tested. No `unsafe` |
+| `tools/mkvault.py` | Builds a raw disk image holding a Vault filesystem |
+| `tools/screen_art.py` | Turns the crest and the fonts into what the Keep draws, in `keep/assets/` |
+| `assets/` | The Rook crest; Rufus, the watchman; and the fonts, [Cinzel](https://github.com/NDISCOVER/Cinzel) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), both under the SIL Open Font License |
+| `UNSAFE.md` | Every unsafe use, and why it is sound |
+| `tools/check.py` | Review checks: unsafe only in the low-level modules and listed in UNSAFE.md; the Keep under 10,000 lines |
+| `tests/` | The tests that run Rook in QEMU: booting, two machines on a wire, and the shell |

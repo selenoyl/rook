@@ -176,7 +176,7 @@ fn run(line: &str) {
             verdict(
                 crypto::self_test(),
                 "SHA-2, SHA-3, ChaCha20-Poly1305, X25519, Ed25519,\n\
-                 ML-KEM-1024, ML-DSA-87 and SLH-DSA match their vectors",
+                 \x20   ML-KEM-1024, ML-DSA-87 and SLH-DSA match their vectors",
             );
         }
         "drawbridge" => verdict(
