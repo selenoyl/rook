@@ -149,6 +149,12 @@ def answers(text):
     return lambda lines: shows(text)(lines) and last_line(lines) == "rook>"
 
 
+def only_a_prompt(m):
+    """Nothing but the prompt below the start page's art."""
+    top = 16 if m.text else 21
+    return lambda lines: [line for line in lines[top:] if line] == ["rook>"]
+
+
 def strokes(cell):
     """Which pixels of a cell are more letter than background, in any color."""
     if cell == bytes(FIELD) * (len(cell) // 3):
@@ -209,7 +215,7 @@ def art_is_right(m):
 
 def run_steps(m, save):
     """Each step: its name, and whether it worked."""
-    yield "the shell comes up on the start page", m.wait_for(answers("You are at the console."), BOOT_TIMEOUT)
+    yield "the shell comes up on the start page", m.wait_for(only_a_prompt(m), BOOT_TIMEOUT)
     if m.iso:
         log = open(m.serial_log, errors="replace").read()
         yield "the screen is the one GRUB set up", "screen: graphics, from the boot loader" in log

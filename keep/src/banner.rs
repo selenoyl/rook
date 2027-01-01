@@ -27,7 +27,7 @@ struct Layout {
 const GRAPHICS: Layout = Layout {
     report: (24, 23),
     credit: 35,
-    console: 21,
+    console: 22,
 };
 const TEXT: Layout = Layout {
     report: (16, 12),

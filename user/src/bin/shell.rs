@@ -34,14 +34,11 @@ user::program!(main);
 
 /// `falls` is how many times Michael has had to bring the shell back.
 fn main(falls: u64) -> ! {
-    if falls == 0 {
-        SCREEN.colored(WHITE, "The Keep stands. You are at the console.\n");
-    } else {
+    if falls > 0 {
         SCREEN.colored(LIGHT_GREEN, "Michael brought the shell back.");
         SCREEN.color(DARK_GRAY);
-        say!("  Falls so far: {falls}. The Keep never stopped.");
+        say!("  Falls so far: {falls}. The Keep never stopped.\n");
     }
-    SCREEN.colored(DARK_GRAY, "Type 'help' for commands.\n\n");
 
     let mut keyboard = Keyboard::new(KEYBOARD);
     let mut history = History::new();
