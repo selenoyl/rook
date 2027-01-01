@@ -39,7 +39,7 @@ fn main(_: u64) -> ! {
         user::exit(1)
     };
     // Most often there is no wait. If there is, a person should know why
-    // the screen is empty.
+    // they still see the loading screen.
     if !files::answers(VAULT, 2 * TICKS_PER_SECOND) {
         SCREEN.colored(DARK_GRAY, "Waiting for the disk...\n");
     }

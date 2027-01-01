@@ -4,9 +4,10 @@
 Usage: screen_art.py          write the files below into keep/assets/
        screen_art.py --check  only check that they are up to date
 
-  hero.bin   The top of the start page, 1024 pixels wide: the crest, the
-             name and the motto, each a mask of how much of its color
-             covers each pixel, which is what makes the edges smooth.
+  hero.bin   The art, 1024 pixels wide: the crest, the name, the line
+             under it, the motto, and that line once more, with light on it.
+             Each is a mask of how much of its color covers each pixel,
+             which is what makes the edges smooth.
   font.bin   The console's letters, as masks of the same kind.
   crest.bin  The crest as 8x16 glyphs, for a display with only text mode.
 
@@ -57,7 +58,7 @@ def crest_mask():
     return mask.crop(mask.point(lambda v: 255 if v > 127 else 0).getbbox())
 
 
-# --- the start page ---
+# --- the art ---
 
 def lettering(text, size, weight, spacing):
     """A line of Cinzel with `spacing` pixels between letters, as a mask."""
@@ -78,15 +79,18 @@ def lettering(text, size, weight, spacing):
     return mask.resize((round(mask.width / scale), round(mask.height / scale)), Image.LANCZOS)
 
 
-def rule(length):
-    """A hairline that fades out at both ends, with the crest's diamond."""
+def rule(length, glow=0):
+    """A hairline that fades out at both ends, with the crest's diamond. `glow` is how strong it is just beside the line."""
     scale = 4
     mask = Image.new("L", (length, 11))
     middle = length // 2
     for x in range(length):
         reach = abs(x - middle)
         if reach > 14:
-            mask.putpixel((x, 5), round(255 * (1 - (reach / middle)) ** 0.8))
+            strength = 255 * (1 - (reach / middle)) ** 0.8
+            mask.putpixel((x, 5), round(strength))
+            for beside in (4, 6):
+                mask.putpixel((x, beside), round(strength * glow))
     gem = Image.new("L", (11 * scale, 11 * scale))
     draw = ImageDraw.Draw(gem)
     half, edge = 5.5 * scale, 11 * scale
@@ -98,13 +102,14 @@ def rule(length):
 
 
 def hero():
-    """The pieces of the start page: mask, top edge, color. All centered."""
+    """The pieces of the art: mask, top edge, color. All centered."""
     crest = crest_mask().resize((224, 224), Image.LANCZOS)
     return [
         (crest, 36, GOLD),
         (lettering("ROOK", 84, 500, 26), 290, IVORY),
         (rule(560), 372, GOLD_LINE),
         (lettering(MOTTO, 14, 500, 1.6), 398, GOLD_DARK),
+        (rule(560, glow=0.4), 372, GOLD),
     ]
 
 
@@ -168,7 +173,8 @@ def crest_bin():
             sum(0x80 >> x for x in range(8) if pixels.getpixel((col * 8 + x, row * 16 + y)) > THRESHOLD)
             for y in range(16))
 
-    in_use = set("".join(GLYPHS).encode("cp437"))
+    # The line under the name is made of these.
+    in_use = set("".join(GLYPHS + ["─"]).encode("cp437"))
     free = [code for code in range(1, 256) if code not in in_use]
     codes = {bytes(16): 0x20}  # a blank cell is a space
     cells = bytearray()

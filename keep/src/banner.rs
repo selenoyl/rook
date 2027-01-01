@@ -1,11 +1,12 @@
-//! The start page: the Rook crest, the name and the motto, with the boot
-//! report or the console below.
+//! What the Keep itself puts on the screen: the crest, the name and the
+//! motto, either alone as the loading screen, or with the boot report below.
 
 #![forbid(unsafe_code)]
 
 use crate::arch::vga;
 use crate::screen::{self, Pen};
-use abi::console::{DARK_GRAY, GOLD, GOLD_DARK, LIGHT_GRAY, LIGHT_RED, WHITE};
+use crate::{arch::cpu, sched};
+use abi::console::{DARK_GRAY, GOLD, GOLD_DARK, GOLD_DEEP, LIGHT_GRAY, LIGHT_RED, LOADING, WHITE};
 use core::fmt::{self, Write};
 
 /// For a display with only text mode, the crest as VGA glyphs: which
@@ -16,23 +17,36 @@ const CREST_COLS: usize = 22;
 const CREST_ROWS: usize = 11;
 const MOTTO: &str = "Nisi Dominus custodierit civitatem, frustra vigilat qui custodit eam.";
 
-/// Where things go below the header, by row.
+/// How many ticks the light on the loading screen takes to run out along the
+/// line, and when it starts over. It is there a moment before the shell is.
+const LIGHT: u64 = LOADING - 20;
+const LIGHT_AGAIN: u64 = LOADING + 50;
+
+/// The line under the name in text mode: its character, where it goes, and
+/// how long each half is.
+const LINE: u8 = 0xC4;
+const LINE_ROW: usize = 13;
+const LINE_HALF: usize = 28;
+
+/// Where things go: rows, and for the art on the loading screen, how much
+/// lower it is than in the boot report. That is in rows too in text mode,
+/// and otherwise in pixels.
 struct Layout {
     /// The boot report's first row, and the column it starts at.
     report: (usize, usize),
     credit: usize,
-    console: usize,
+    loading: usize,
 }
 
 const GRAPHICS: Layout = Layout {
     report: (24, 23),
     credit: 35,
-    console: 22,
+    loading: 148,
 };
 const TEXT: Layout = Layout {
     report: (16, 12),
     credit: 24,
-    console: 16,
+    loading: 5,
 };
 
 /// The width of the boot report's labels.
@@ -104,21 +118,22 @@ fn text(pen: &mut Pen, row: usize, col: usize, s: &str, color: u8) -> usize {
     Line::new(format_args!("{s}")).draw(pen, row, col, color)
 }
 
-/// Clear the screen and draw the top of the page.
-fn draw_header(pen: &mut Pen) {
+/// Clear the screen and draw the art, `down` from where it is in the boot
+/// report.
+fn draw_art(pen: &mut Pen, down: usize) {
     pen.clear();
     if pen.is_graphics() {
-        pen.hero();
+        pen.hero(down);
         return;
     }
-    draw_text_crest(pen);
-    Line::new(format_args!("R  O  O  K")).center(pen, 12, WHITE);
-    Line::new(format_args!("{MOTTO}")).center(pen, 14, GOLD_DARK);
+    draw_text_crest(pen, down);
+    Line::new(format_args!("R  O  O  K")).center(pen, down + 12, WHITE);
+    Line::new(format_args!("{MOTTO}")).center(pen, down + 14, GOLD_DARK);
 }
 
 /// Load the crest's glyphs and draw it in text mode. If the display won't
 /// take glyphs, its place stays empty: better no crest than a scrambled one.
-fn draw_text_crest(pen: &mut Pen) {
+fn draw_text_crest(pen: &mut Pen, down: usize) {
     let Some((cells, glyphs)) = CREST.split_at_checked(CREST_COLS * CREST_ROWS * 2) else {
         return;
     };
@@ -130,16 +145,58 @@ fn draw_text_crest(pen: &mut Pen) {
     let left = (pen.cols() - CREST_COLS) / 2;
     for (i, cell) in cells.chunks_exact(2).enumerate() {
         let attr = if cell[1] == 0 { GOLD } else { GOLD << 4 };
-        pen.put(i / CREST_COLS, left + i % CREST_COLS, cell[0], attr);
+        pen.put(down + i / CREST_COLS, left + i % CREST_COLS, cell[0], attr);
     }
 }
 
-/// The start page with the text console below it, for the shell.
-pub fn start_console() {
+/// The loading screen: the art alone, in the middle.
+pub fn draw_loading() {
     screen::draw(|pen| {
-        draw_header(pen);
-        pen.start_console(layout(pen).console);
+        draw_art(pen, layout(pen).loading);
+        draw_light(pen, 0);
     });
+}
+
+/// Keep the loading screen alive: light runs out along the line under the
+/// name, again and again if it takes long. Returns once a program has the
+/// screen.
+pub fn keep_loading() {
+    let mut shown = 0;
+    let mut loading = true;
+    while loading {
+        let lit = (sched::now() % LIGHT_AGAIN).min(LIGHT);
+        // Nobody can take the screen while this has it, so what a program
+        // wrote is never drawn over.
+        screen::draw(|pen| {
+            loading = !pen.is_console();
+            if loading && lit != shown {
+                draw_light(pen, lit);
+            }
+        });
+        shown = lit;
+        cpu::wait_for_interrupt();
+    }
+}
+
+/// The line under the name on the loading screen, `lit` out of `LIGHT`.
+fn draw_light(pen: &mut Pen, lit: u64) {
+    let down = layout(pen).loading;
+    let (lit, all) = (lit as usize, LIGHT as usize);
+    if pen.is_graphics() {
+        pen.light(down, lit, all);
+        return;
+    }
+    let middle = pen.cols() / 2;
+    for i in 0..LINE_HALF {
+        let color = if i < LINE_HALF * lit / all {
+            GOLD
+        } else {
+            GOLD_DEEP
+        };
+        for col in [middle - 1 - i, middle + i] {
+            pen.put(down + LINE_ROW, col, LINE, color);
+        }
+    }
 }
 
 /// One row of the boot report, over whatever was there.
@@ -175,10 +232,10 @@ pub fn draw_checks(breakpoint_ok: bool, ring3: Option<bool>) {
     });
 }
 
-/// The start page with the boot report below it.
+/// The boot report, below the art.
 pub fn draw(s: &Summary) {
     screen::draw(|pen| {
-        draw_header(pen);
+        draw_art(pen, 0);
         let nx = if s.nx { "on" } else { "OFF" };
         let walls = if s.walls { "up" } else { "OFF" };
         let rows = [

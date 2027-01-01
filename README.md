@@ -12,7 +12,7 @@
 
 <br>
 
-<img src="docs/images/start.png" width="820" alt="Rook's start page: the crest, the name, the motto, and a prompt">
+<img src="docs/images/loading.png" width="820" alt="Rook's loading screen: the crest, the name, and the motto, with a line of light between them">
 
 </div>
 
@@ -36,9 +36,9 @@ make run     # boot it in a QEMU window, with the boot report
 make iso     # build build/rook.iso, for a virtual machine or a PC
 ```
 
-The ISO boots to the shell you see above. In Hyper-V, use a **Generation 1**
-machine. Then type `help`, or `crash` to bring the shell down and watch the
-system heal it. Give it a blank disk and it keeps your files, too.
+The ISO shows the screen above while it starts, and then the shell. In Hyper-V,
+use a **Generation 1** machine. Type `help`, or `crash` to bring the shell down
+and watch the system heal it. Give it a blank disk and it keeps your files, too.
 [More on building and booting →](docs/building.md)
 
 ## What is inside

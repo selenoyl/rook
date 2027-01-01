@@ -20,7 +20,9 @@ use core::fmt::{Arguments, Write};
 use line::{History, read_line};
 use seal::{Approval, Kind, Manifest, RoundTable, SeatKeys, image_hash, verify_image};
 use user::TICKS_PER_SECOND;
-use user::abi::console::{DARK_GRAY, GOLD, GOLD_DARK, LIGHT_GRAY, LIGHT_GREEN, LIGHT_RED, WHITE};
+use user::abi::console::{
+    DARK_GRAY, GOLD, GOLD_DARK, LIGHT_GRAY, LIGHT_GREEN, LIGHT_RED, LOADING, WHITE,
+};
 use user::abi::{INTERFACE, RELEASE, arg};
 use user::angels::{self, MAX_LIST, State};
 use user::console::Console;
@@ -44,6 +46,8 @@ mod line;
 user::program!(main);
 
 fn main(arg: u64) -> ! {
+    // What it says first takes the place of the loading screen.
+    let _ = user::sleep(LOADING.saturating_sub(user::now()));
     greet(arg);
     let mut keyboard = Keyboard::new(KEYBOARD);
     let mut history = History::new();

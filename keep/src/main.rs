@@ -126,6 +126,10 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
         frames.free_bytes() >> 20
     );
     screen::init(graphics);
+    let for_shell = matches!(watch, Watch::Shell);
+    if for_shell {
+        banner::draw_loading();
+    }
     let tick_counts = setup_timer();
 
     let walls = arch::cpu::harden();
@@ -146,24 +150,23 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
         None => kprintln!("[keep] entropy: no hardware RNG; CSPRNG seeded weakly from the clock"),
     }
 
-    banner::draw(&banner::Summary {
-        usable_mib: boot.usable_bytes() >> 20,
-        free_mib: frames.free_bytes() >> 20,
-        stack_guards: guards,
-        ticks_per_second: TICKS_PER_SECOND,
-        walls: walls_ok,
-        nx,
-        check_ok,
-    });
+    if !for_shell {
+        banner::draw(&banner::Summary {
+            usable_mib: boot.usable_bytes() >> 20,
+            free_mib: frames.free_bytes() >> 20,
+            stack_guards: guards,
+            ticks_per_second: TICKS_PER_SECOND,
+            walls: walls_ok,
+            nx,
+            check_ok,
+        });
+    }
 
     // The kernel-wall attacks run in ring 0 and never reach user mode.
     if let Some(name @ ("null" | "wx" | "nx" | "stray" | "stack")) = boot.value("test") {
         attack(name);
     }
 
-    if matches!(watch, Watch::Shell) {
-        banner::start_console();
-    }
     arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);
     kprintln!(
         "[keep] sched: timer on, {TICKS_PER_SECOND} ticks a second; the boot thread is now the idle task"
@@ -173,6 +176,7 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
         Watch::Peace => sched::become_idle(),
         Watch::Shell => {
             kprintln!("[keep] console: the keyboard and screen are the shell's");
+            banner::keep_loading();
             sched::become_idle()
         }
         Watch::Checks { check, gabriel } => {

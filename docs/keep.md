@@ -117,6 +117,10 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
   The description is untrusted input like any other: a mode whose memory
   would be on top of RAM is refused. QEMU's `-kernel` shortcut offers no
   graphics mode, so there the Keep turns on QEMU's own adapter.
+- While the Keep and its programs start, the screen shows the crest, the name
+  and the motto, and light runs out along the line under the name. The first
+  program to write something gets the whole screen. That is the shell, and it
+  waits until two seconds have passed, so that there is time to look.
 - The crest, the name, the motto and the letters are kept as masks of how
   much of each pixel they cover, which is what makes the edges smooth. The
   Keep blends them into a picture in its own memory and copies the rows that
@@ -159,7 +163,7 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
 | `keep/src/programs.rs` | The user programs' ELF images, embedded by `keep/build.rs` |
 | `keep/src/trap.rs` | What to do on each CPU exception |
 | `keep/src/screen.rs` | The screen: letters, art and the text console, in graphics or VGA text |
-| `keep/src/banner.rs` | The start page and the boot report |
+| `keep/src/banner.rs` | The loading screen and the boot report |
 | `abi/` | The system-call interface (call numbers, errors, message and status encodings), shared by the Keep and the user programs |
 | `user/` | Rook's user programs: Michael the supervisor, `check` the ring-3 test program, `vault` the storage service, `gabriel` the messenger, `raphael` the healer, `ward` for testing updates, and `shell` the console; `ata.rs`, `ne2000.rs` and `ps2.rs` in `user/src/` are the ring-3 disk, network and keyboard drivers. `user/src/sys.rs` is the other place `unsafe` is allowed |
 | `crypto/` | Rook's cryptography, from the specs: SHA-2, SHA-3/SHAKE, HMAC, HKDF, ChaCha20-Poly1305, X25519, Ed25519, ML-KEM-1024, ML-DSA-87, SLH-DSA, verified against the official vectors. No `unsafe`, no external crates |

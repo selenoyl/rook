@@ -8,8 +8,8 @@ BIOS and GRUB. Keys go in through QEMU's emulated PS/2 keyboard, and the
 screen is read back from its display, so this covers the whole path a
 person uses. In graphics it recognizes the Keep's letters in the pixels; in
 VGA text mode (--text, for a kernel) it reads the text buffer. --vga picks
-another of QEMU's display adapters, and --save saves the start page, which
-needs Pillow.
+another of QEMU's display adapters, and --save saves the loading screen,
+which needs Pillow.
 
 The disks are made with vault/examples/mkvault.rs, and hold updates from
 `make updates`. `make` builds both first.
@@ -43,9 +43,16 @@ TRIAL_TIMEOUT = 30
 FIELD, GOLD = (0x15, 0x17, 0x1B), (0xF2, 0xC2, 0x30)
 WIDTH, HEIGHT = 1024, 768
 COLS, ROWS, LEFT, TOP, CELL_W, CELL_H = 98, 37, 22, 14, 10, 20
-# The text screen, and the crest on it: see keep/src/banner.rs.
+# The text screen, and its colors.
 TEXT_COLS, TEXT_ROWS = 80, 25
-GOLD_COLOR, CREST_ROWS, CREST_COLS = 3, 11, 22
+TEXT_GOLD_DEEP, TEXT_GOLD_DARK, TEXT_GOLD, TEXT_WHITE = 1, 2, 3, 15
+# The loading screen: see keep/src/banner.rs. How much lower its art is than
+# it was made, in pixels and in rows of text, and how the text one looks.
+LOADING_DOWN, TEXT_LOADING_DOWN = 148, 5
+CREST_ROWS, CREST_COLS = 11, 22
+TEXT_NAME = "R  O  O  K"
+TEXT_MOTTO = "Nisi Dominus custodierit civitatem, frustra vigilat qui custodit eam."
+TEXT_LINE, TEXT_LINE_HALF = 0xC4, 28
 
 KEY_NAMES = {" ": "spc", "\n": "ret", "-": "minus", ".": "dot", ",": "comma", "/": "slash"}
 
@@ -56,6 +63,7 @@ class Machine:
         self.iso = args.image.endswith(".iso")
         self.cols = TEXT_COLS if self.text else COLS
         self.letters = letters()
+        self.loading_screen = text_loading_screen() if self.text else loading_screen()
         self.rows = {}
         self.work = tempfile.mkdtemp(prefix="rook-shell-")
         self.dump = os.path.join(self.work, "screen.ppm")
@@ -154,6 +162,26 @@ class Machine:
             self.letters[shape] = next(near, "#")
         return self.letters[shape]
 
+    def watch_loading(self, save=None):
+        """Watch the loading screen until it has been gone for half a second. Returns
+        when it was right, to the last pixel, and how far its line was lit then."""
+        before, lines, after = self.loading_screen
+        seen, deadline = [], time.time() + BOOT_TIMEOUT
+        while time.time() < deadline:
+            screen = self.text_cells() if self.text else self.pixels()
+            line = screen[len(before):len(before) + len(next(iter(lines)))]
+            below = screen[len(before) + len(line):]
+            lit = lines.get(tuple(line) if self.text else line)
+            # Cut short where QEMU shows a line less.
+            if lit is None or screen[:len(before)] != before or not below or below != after[:len(below)]:
+                continue
+            seen.append((time.time(), lit))
+            deadline = time.time() + 0.5
+            if save and lit > 0.6:
+                save_screen(self, save)
+                save = None
+        return seen
+
     def wait_for(self, what, timeout=STEP_TIMEOUT):
         """Wait for `what(screen lines)` to be true; returns whether it was."""
         deadline = time.time() + timeout
@@ -166,7 +194,7 @@ class Machine:
     def ask(self, typed, want):
         """Type a command on a clear screen; returns whether `want` came back."""
         self.type("clear\n")
-        cleared = self.wait_for(lambda lines: [line for line in lines if line] == ["rook>"])
+        cleared = self.wait_for(only_a_prompt)
         self.type(typed)
         return cleared and self.wait_for(answers(want))
 
@@ -196,10 +224,9 @@ def answers(text):
     return lambda lines: shows(text)(lines) and last_line(lines) == "rook>"
 
 
-def only_a_prompt(m):
-    """Nothing but the prompt below the start page's art."""
-    top = 16 if m.text else 21
-    return lambda lines: [line for line in lines[top:] if line] == ["rook>"]
+def only_a_prompt(lines):
+    """The prompt is at the top, and nothing else is on screen."""
+    return lines[:1] == ["rook>"] and not any(lines[1:])
 
 
 def strokes(cell):
@@ -229,8 +256,8 @@ def blend(back, front, cover):
     return bytes((b * (255 - cover) + f * cover + 127) // 255 for b, f in zip(back, front))
 
 
-def hero_as_made():
-    """The start page's art: for each row of pixels it covers, where and what."""
+def art():
+    """The pieces of the Keep's art: where each goes, and its rows of pixels."""
     data = open(os.path.join(ASSETS, "hero.bin"), "rb").read()
     at = 0
     while at < len(data):
@@ -243,21 +270,56 @@ def hero_as_made():
             i += 2 if packed[i] in (0, 255) else 1
         assert len(mask) == width * height
         shades = [blend(FIELD, color, c) for c in range(256)]
-        for row in range(height):
-            yield x, y + row, b"".join(shades[c] for c in mask[row * width:(row + 1) * width])
+        yield x, y, [b"".join(shades[c] for c in mask[row * width:(row + 1) * width]) for row in range(height)]
         at += 16 + length
 
 
-def art_is_right(m):
-    if m.text:
-        # The cells in crest.bin, as the Keep colors them.
-        data = open(os.path.join(ASSETS, "crest.bin"), "rb").read()
-        made = [code | GOLD_COLOR << (12 if swap else 8) for code, swap in zip(data[::2], data[1::2])]
-        cells, left = m.text_cells(), (TEXT_COLS - CREST_COLS) // 2
-        return all(cells[row * TEXT_COLS + left:][:CREST_COLS] == made[row * CREST_COLS:][:CREST_COLS]
-                   for row in range(CREST_ROWS))
-    pixels = m.pixels()
-    return all(pixels[(y * WIDTH + x) * 3:][:len(line)] == line for x, y, line in hero_as_made())
+def loading_screen():
+    """The loading screen as it should be: what is above the line under the name, how
+    those rows look with the line lit so far, from 0 to 1, and what is below them."""
+    picture = bytearray(bytes(FIELD) * (WIDTH * HEIGHT))
+
+    def paint(x, y, rows, first, last):
+        for i, row in enumerate(rows):
+            at = ((LOADING_DOWN + y + i) * WIDTH + x) * 3
+            picture[at + first * 3:at + last * 3] = row[first * 3:last * 3]
+
+    *pieces, light = art()
+    for x, y, rows in pieces:
+        paint(x, y, rows, 0, len(rows[0]) // 3)
+    x, y, rows = light
+    start, middle = (LOADING_DOWN + y) * WIDTH * 3, len(rows[0]) // 6
+    end = start + len(rows) * WIDTH * 3
+    lines = {bytes(picture[start:end]): 0}
+    for reach in range(1, middle + 1):
+        paint(x, y, rows, middle - reach + 1, middle + reach)
+        lines[bytes(picture[start:end])] = reach / middle
+    return bytes(picture[:start]), lines, bytes(picture[end:])
+
+
+def text_loading_screen():
+    """The same in text mode, as cells."""
+    def centered(codes, color):
+        left = (TEXT_COLS - len(codes)) // 2
+        return blank[:left] + [c | color << 8 for c in codes] + blank[:TEXT_COLS - left - len(codes)]
+
+    blank = [0x20] * TEXT_COLS
+    data = open(os.path.join(ASSETS, "crest.bin"), "rb").read()
+    # A cell whose colors swap has the gold behind it.
+    crest = [code | TEXT_GOLD << (4 if swap else 0) + 8 for code, swap in zip(data[::2], data[1::2])]
+    left = (TEXT_COLS - CREST_COLS) // 2
+    before = blank * TEXT_LOADING_DOWN
+    for row in range(CREST_ROWS):
+        before += blank[:left] + crest[row * CREST_COLS:][:CREST_COLS] + blank[:TEXT_COLS - left - CREST_COLS]
+    before += blank + centered(TEXT_NAME.encode(), TEXT_WHITE)
+    lines = {}
+    for reach in range(TEXT_LINE_HALF + 1):
+        half = [TEXT_GOLD] * reach + [TEXT_GOLD_DEEP] * (TEXT_LINE_HALF - reach)
+        line = [TEXT_LINE | color << 8 for color in half[::-1] + half]
+        side = blank[:TEXT_COLS // 2 - TEXT_LINE_HALF]
+        lines[tuple(side + line + side)] = reach / TEXT_LINE_HALF
+    after = centered(TEXT_MOTTO.encode(), TEXT_GOLD_DARK)
+    return before, lines, after + blank * (TEXT_ROWS - (len(before) + len(after)) // TEXT_COLS - 1)
 
 
 class Bench:
@@ -269,12 +331,17 @@ class Bench:
         self.work = tempfile.mkdtemp(prefix="rook-disks-")
         self.disk = os.path.join(self.work, "disk.img")
 
-    def boot(self, disk=True, until=None, timeout=BOOT_TIMEOUT):
-        """Cut the power and start again. Returns the machine, and whether the shell came up, or `until` was true."""
+    def start(self, disk=True):
+        """Cut the power and start again."""
         if self.machine:
             self.machine.stop()
-        m = self.machine = Machine(self.args, self.disk if disk else None)
-        return m, m.wait_for(until or only_a_prompt(m), timeout)
+        self.machine = Machine(self.args, self.disk if disk else None)
+        return self.machine
+
+    def boot(self, disk=True, until=only_a_prompt, timeout=BOOT_TIMEOUT):
+        """Start again. Returns the machine, and whether the shell came up, or `until` was true."""
+        m = self.start(disk)
+        return m, m.wait_for(until, timeout)
 
     def make_vault(self, *contents):
         """Start over with a new disk. `contents` are AREA/NAME=FILE."""
@@ -299,15 +366,17 @@ class Bench:
 
 
 def commands(bench):
-    """What the shell does without a disk."""
-    m, up = bench.boot(disk=False)
-    yield "the shell comes up on the start page", up
+    """The loading screen, and what the shell does without a disk."""
+    m = bench.start(disk=False)
+    seen = m.watch_loading(bench.args.save)
+    yield f"the loading screen is right, {'cell for cell' if m.text else 'pixel for pixel'}", len(seen) > 2
+    yield "it stays long enough to be seen", seen[-1][0] - seen[0][0] > 1
+    lit = [far for _, far in seen]
+    yield "light runs out along its line meanwhile", lit == sorted(lit) and len(set(lit)) > 5 and lit[-1] == 1
+    yield "then the shell has the screen, with the prompt at the top", m.wait_for(only_a_prompt)
     if m.iso:
         log = open(m.serial_log, errors="replace").read()
         yield "the screen is the one GRUB set up", "screen: graphics, from the boot loader" in log
-    yield "the start page's art is right, pixel for pixel", art_is_right(m)
-    if bench.args.save:
-        save_screen(m, bench.args.save)
     steps = [
         ("help lists the commands", "help\n", "bring the shell down"),
         ("Shift types capitals", "echo Hello Rook\n", "Hello Rook"),

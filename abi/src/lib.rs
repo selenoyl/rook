@@ -136,6 +136,11 @@ pub mod console {
     /// Add one of the 16 colors to this to draw what follows in it.
     pub const COLOR: u8 = 0x10;
 
+    /// How long the loading screen stays, in ticks since the scheduler
+    /// started, for a person to get to see it. The first `PRINT` takes its
+    /// place, so a program that isn't in a hurry waits until then.
+    pub const LOADING: u64 = 2 * super::TICKS_PER_SECOND;
+
     // The colors Rook's screens use. The golds are the crest's.
     pub const GOLD_DEEP: u8 = 0x1;
     pub const GOLD_DARK: u8 = 0x2;

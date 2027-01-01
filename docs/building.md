@@ -22,8 +22,8 @@ the art.
 ## On a virtual machine or a PC
 
 `make iso` builds `build/rook.iso`, which boots through an ordinary BIOS and
-GRUB, as a CD or from a USB stick. It goes straight to the start page and the
-shell. It needs no disk and no network card.
+GRUB, as a CD or from a USB stick. It goes straight to the loading screen and
+the shell. It needs no disk and no network card.
 
 **Hyper-V:** make a **Generation 1** machine and attach `rook.iso` as its DVD.
 Generation 2 is UEFI only, which Rook doesn't support yet. For the boot log,
@@ -48,7 +48,7 @@ The Keep reads these words from its kernel command line:
 | Word | What it does |
 | --- | --- |
 | *(none)* | Everything: the self-check, the Vault and Gabriel. Needs the disk and the NE2000 network card that `make run` attaches, and stops safely without them |
-| `shell` | The start page and the shell |
+| `shell` | The loading screen and the shell |
 | `console` | The self-check, without a disk or network card |
 | `net=server`, `net=client` | One side of the two-machine network demo |
 | `text` | Use the plain text screen |
@@ -79,7 +79,7 @@ under a minute.
 - **The network test** (`tests/net_test.py`) puts two Rooks on one wire.
 - **The shell test** (`tests/shell_test.py`) types on the keyboard and reads the
   letters back out of the pixels, in graphics and in text mode. It also checks
-  the start page's art pixel for pixel, cuts the power to see that files are
+  the loading screen pixel for pixel, cuts the power to see that files are
   still there, and makes sure a disk with something else on it stays untouched.
   And it puts newer shells on the disk for Raphael: one that works, one with a
   bit changed, and one that hangs.

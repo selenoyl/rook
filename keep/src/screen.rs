@@ -1,6 +1,6 @@
 //! The screen: a grid of characters, drawn either in a graphics mode, with
-//! smooth letters and the art of the start page, or in VGA text mode where
-//! there is no graphics mode to be had.
+//! smooth letters and the Keep's art, or in VGA text mode where there is no
+//! graphics mode to be had.
 //!
 //! In a graphics mode everything is drawn into a picture in the Keep's own
 //! memory first, and the rows that changed are then copied to the display.
@@ -14,9 +14,13 @@ use crate::bootinfo::Framebuffer;
 use abi::console;
 use core::ops::Range;
 
-/// The start page's art and the letters, made by tools/screen_art.py, which
-/// describes both formats.
+/// The art and the letters, made by tools/screen_art.py, which describes
+/// both formats.
 const HERO: &[u8] = include_bytes!("../assets/hero.bin");
+/// Which piece of the art is the line under the name, and which is the same
+/// with light on it: the last one.
+const RULE: usize = 2;
+const LIGHT: usize = 4;
 const FONT: &[u8] = include_bytes!("../assets/font.bin");
 /// A letter's cell, in pixels.
 const CELL_W: usize = 10;
@@ -53,7 +57,8 @@ pub struct Screen {
     row: usize,
     col: usize,
     attr: u8,
-    /// Whether the console is in use, and so shows a cursor.
+    /// Whether a program has the screen, for its console. Until then it is
+    /// the Keep's own.
     console: bool,
     /// The rows of the picture that the display hasn't been sent.
     stale: Range<usize>,
@@ -97,11 +102,16 @@ pub fn draw(f: impl FnOnce(&mut Pen)) {
 }
 
 /// Write bytes to the text console at the cursor, as `abi::console` says.
-/// Returns how many columns and rows the screen has. This is what the
-/// `print` system call drives.
+/// The first time, that clears away what the Keep had on the screen. Returns
+/// how many columns and rows the screen has. This is what the `print` system
+/// call drives.
 pub fn console_write(bytes: &[u8]) -> (usize, usize) {
     let mut size = (0, 0);
     draw(|pen| {
+        if !pen.screen.console {
+            pen.clear();
+            pen.screen.console = true;
+        }
         pen.cursor(false);
         for &b in bytes {
             pen.type_byte(b);
@@ -121,6 +131,11 @@ pub struct Pen<'a> {
 impl Pen<'_> {
     pub fn is_graphics(&self) -> bool {
         self.screen.graphics.is_some()
+    }
+
+    /// Whether a program has the screen now.
+    pub fn is_console(&self) -> bool {
+        self.screen.console
     }
 
     pub fn cols(&self) -> usize {
@@ -206,51 +221,50 @@ impl Pen<'_> {
         }
     }
 
-    /// Draw the art of the start page: the crest, the name and the motto.
-    /// Only for a graphics mode.
-    pub fn hero(&mut self) {
-        let mut rest = HERO;
-        while let Some((header, after)) = rest.split_first_chunk::<16>() {
-            let word = |at: usize| usize::from(u16::from_le_bytes([header[at], header[at + 1]]));
-            let color = u32::from_be_bytes([0, header[8], header[9], header[10]]);
-            let length = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
-            let Some((mask, next)) = after.split_at_checked(length as usize) else {
-                return;
-            };
-            self.stencil(word(0), word(2), word(4), color, mask);
-            rest = next;
+    /// Draw the art, `down` pixels lower than it was made: the crest, the
+    /// name, the line under it and the motto. Only for a graphics mode.
+    pub fn hero(&mut self, down: usize) {
+        for piece in pieces().take(LIGHT) {
+            self.stencil(&piece, down, |_| true);
         }
-        self.touch(0..HEIGHT);
     }
 
-    /// Paint `color` through a mask `width` pixels wide, with its top left
-    /// corner at `x` and `y`.
-    fn stencil(&mut self, x: usize, y: usize, width: usize, color: u32, mask: &[u8]) {
+    /// Draw the line under the name again, with light on it from the middle
+    /// out: `lit` of `all` the way.
+    pub fn light(&mut self, down: usize, lit: usize, all: usize) {
+        if let Some(rule) = pieces().nth(RULE) {
+            self.stencil(&rule, down, |_| true);
+        }
+        if let Some(light) = pieces().nth(LIGHT) {
+            let middle = light.width / 2;
+            let reach = middle * lit / all;
+            self.stencil(&light, down, |x| x.abs_diff(middle) < reach);
+        }
+    }
+
+    /// Paint the columns of a piece of the art that `shown` picks on the
+    /// bare field, `down` pixels lower than it was made.
+    fn stencil(&mut self, piece: &Piece, down: usize, shown: impl Fn(usize) -> bool) {
+        let top = piece.y + down;
         let mut at = 0;
-        let mut bytes = mask.iter();
+        let mut bytes = piece.mask.iter();
         while let Some(&cover) = bytes.next() {
             let run = match cover {
                 0 | 255 => bytes.next().map_or(0, |&n| usize::from(n)),
                 _ => 1,
             };
             for i in at..at + run {
-                let (row, col) = (y + i / width, x + i % width);
-                if let Some(pixel) = self.picture.get_mut(row * WIDTH + col) {
-                    *pixel = blend(*pixel, color, cover);
+                let (row, col) = (i / piece.width, i % piece.width);
+                let place = (top + row) * WIDTH + piece.x + col;
+                if let Some(pixel) = self.picture.get_mut(place)
+                    && shown(col)
+                {
+                    *pixel = blend(PALETTE[0], piece.color, cover);
                 }
             }
             at += run;
         }
-    }
-
-    /// Start the text console at the left of `row`, leaving what is above
-    /// it on screen.
-    pub fn start_console(&mut self, row: usize) {
-        self.screen.row = row.min(self.rows() - 1);
-        self.screen.col = 0;
-        self.screen.attr = console::WHITE;
-        self.screen.console = true;
-        self.cursor(true);
+        self.touch(top..top + piece.height);
     }
 
     fn type_byte(&mut self, b: u8) {
@@ -325,6 +339,36 @@ impl Pen<'_> {
             }
         }
     }
+}
+
+/// A piece of the art: a mask, and what color goes through it where.
+struct Piece {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    color: u32,
+    mask: &'static [u8],
+}
+
+/// The pieces of the art, from the top down.
+fn pieces() -> impl Iterator<Item = Piece> {
+    let mut rest = HERO;
+    core::iter::from_fn(move || {
+        let (header, after) = rest.split_first_chunk::<16>()?;
+        let word = |at: usize| usize::from(u16::from_le_bytes([header[at], header[at + 1]]));
+        let length = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+        let (mask, next) = after.split_at_checked(length as usize)?;
+        rest = next;
+        Some(Piece {
+            x: word(0),
+            y: word(2),
+            width: word(4),
+            height: word(6),
+            color: u32::from_be_bytes([0, header[8], header[9], header[10]]),
+            mask,
+        })
+    })
 }
 
 /// `front` over `back`, covering it by `cover` out of 255.
