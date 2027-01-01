@@ -1,0 +1,13 @@
+[package]
+name = "gatehouse"
+description = "The Gatehouse: reading and writing the fields of a message, with every length checked"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+test = true
+bench = false
+
+[lints]
+workspace = true

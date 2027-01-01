@@ -23,9 +23,11 @@ CRATES = [
     "net/src",
     "crypto/src",
     "drawbridge/src",
+    "gatehouse/src",
     "remedy/src",
     "seal/src",
     "signet/src",
+    "tidings/src",
     "vault/src",
 ]
 LOW_LEVEL = ["keep/src/arch", "user/src/sys.rs"]

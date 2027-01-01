@@ -27,7 +27,7 @@ pub use release::Release;
 /// The version of this interface: the calls below, and what the services say
 /// to each other. An update names the one it was built for, and runs on no
 /// other.
-pub const INTERFACE: u32 = 1;
+pub const INTERFACE: u32 = 2;
 
 /// The release this was built as. The tests build newer ones by setting
 /// `ROOK_RELEASE`.
@@ -292,18 +292,4 @@ pub mod check {
     pub const CONSOLE: u64 = 4;
     /// The other side of the message checks: listen, and do as asked.
     pub const PEER: u64 = 5;
-}
-
-/// Roles for `gabriel`, the network messenger, chosen with the task's
-/// start argument.
-pub mod gabriel {
-    /// Bring the card up and prove the link locally: ARP the gateway and
-    /// a DHCP round-trip over QEMU's user network.
-    pub const DHCP: u64 = 0;
-    /// Listen on a point-to-point link for another Rook and answer it: the
-    /// Drawbridge responder, then echo over Courier.
-    pub const SERVER: u64 = 1;
-    /// Dial another Rook over a point-to-point link: the Drawbridge
-    /// initiator, then a Courier exchange.
-    pub const CLIENT: u64 = 2;
 }

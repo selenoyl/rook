@@ -1,30 +1,34 @@
-//! A small NE2000 (DP8390) network-card driver, in ring 3.
+//! The NE2000 network card, driven from ring 3.
 //!
-//! Like the ATA driver, this is a user-space driver that reaches the card
-//! only through the capability-gated I/O system calls, holding an I/O Writ
-//! for the card's 32 ports and nothing else. It is PIO (the CPU moves every
-//! word through the card's data port — the NE2000's "remote DMA" is really
-//! programmed I/O), polled (no interrupts), and word-wide. QEMU's `ne2k_isa`
-//! sits at port 0x300, so the Writ covers 0x300..0x320.
+//! The driver reaches the card through an I/O Writ for its 32 ports, and has
+//! no other rights. It looks at the card when it is asked to, without
+//! interrupts, and the CPU moves every byte. QEMU's `ne2k_isa` sits at the
+//! usual place, port 0x300.
 //!
-//! The card has 16 KB of its own buffer RAM in 256-byte pages. The transmit
-//! buffer is one frame at page 0x40; received frames fill a ring from page
-//! 0x46 to 0x80, each behind a 4-byte status header the card writes.
+//! The card has 16 KiB of memory of its own, in pages of 256 bytes. One
+//! frame to send goes to page 0x40. Those that come in fill a ring from page
+//! 0x46 to 0x80, each behind a header of four bytes that the card writes.
+//!
+//! A network loses frames anyway, so whenever the card does something odd,
+//! the driver sets it up afresh and goes on.
 
-// Base and the register offsets within the card's I/O window.
+use crate::TICKS_PER_SECOND;
+
 const BASE: u16 = 0x300;
-const CR: u16 = BASE; // command
-const ISR: u16 = BASE + 0x07; // interrupt status
-const DATA: u16 = BASE + 0x10; // remote-DMA data port
+/// The command register. It also picks one of two pages for those after it.
+const CR: u16 = BASE;
+const DATA: u16 = BASE + 0x10;
 const RESET: u16 = BASE + 0x1F;
 
-// Page-0 registers (written with the command register on page 0).
+// Page 0.
 const PSTART: u16 = BASE + 0x01;
 const PSTOP: u16 = BASE + 0x02;
+/// The last page of the ring that was read.
 const BNRY: u16 = BASE + 0x03;
 const TPSR: u16 = BASE + 0x04;
 const TBCR0: u16 = BASE + 0x05;
 const TBCR1: u16 = BASE + 0x06;
+const ISR: u16 = BASE + 0x07;
 const RSAR0: u16 = BASE + 0x08;
 const RSAR1: u16 = BASE + 0x09;
 const RBCR0: u16 = BASE + 0x0A;
@@ -34,255 +38,256 @@ const TCR: u16 = BASE + 0x0D;
 const DCR: u16 = BASE + 0x0E;
 const IMR: u16 = BASE + 0x0F;
 
-// Page-1 registers.
-const PAR0: u16 = BASE + 0x01; // our MAC filter
-const CURR: u16 = BASE + 0x07; // ring write pointer
-const MAR0: u16 = BASE + 0x08; // multicast filter
+// Page 1.
+/// The card's address, six registers.
+const PAR: u16 = BASE + 0x01;
+/// The page of the ring that the card will write to next.
+const CURR: u16 = BASE + 0x07;
+/// The groups it listens to, eight registers.
+const MAR: u16 = BASE + 0x08;
 
-// Command-register bits.
-const CR_STP: u8 = 0x01;
-const CR_STA: u8 = 0x02;
-const CR_TXP: u8 = 0x04;
-const CR_RD_READ: u8 = 0x08; // remote read
-const CR_RD_WRITE: u8 = 0x10; // remote write
-const CR_RD_ABORT: u8 = 0x20;
-const CR_PAGE1: u8 = 0x40;
+// Commands. Each also says what its data port does.
+const STOP: u8 = 0x21;
+const START: u8 = 0x22;
+const SEND: u8 = 0x26;
+const FETCH: u8 = 0x0A;
+const STORE: u8 = 0x12;
+const PAGE_1: u8 = 0x40;
 
-// Interrupt-status bits.
-const ISR_PRX: u8 = 0x01; // packet received
-const ISR_PTX: u8 = 0x02; // packet transmitted
-const ISR_RDC: u8 = 0x40; // remote DMA complete
-const ISR_RST: u8 = 0x80; // reset / overflow
+// What has happened, in `ISR`.
+const SENT: u8 = 0x02;
+const NOT_SENT: u8 = 0x08;
+const RING_FULL: u8 = 0x10;
+const MOVED: u8 = 0x40;
+const WAS_RESET: u8 = 0x80;
+const EVERYTHING: u8 = 0xFF;
 
-// Ring layout, in 256-byte pages.
-const TX_PAGE: u8 = 0x40;
-const RX_START: u8 = 0x46;
-const RX_STOP: u8 = 0x80;
+const SEND_PAGE: u8 = 0x40;
+const RING_START: u8 = 0x46;
+const RING_END: u8 = 0x80;
 
-/// A short Ethernet frame is padded to this many bytes on the wire.
-const MIN_FRAME: usize = 60;
+const SHORTEST: usize = 60;
+const LONGEST: usize = 1514;
+const HEADER: u16 = 4;
+/// The card reads as this many bytes at address 0: its own address and the
+/// letters "WW", with every byte twice.
+const ABOUT: usize = 32;
 
-/// Polls before giving up, so a missing or stuck card fails instead of
-/// hanging the task.
-const POLL_LIMIT: u32 = 2_000_000;
+/// How long to wait for the card, in ticks. It takes a few milliseconds at
+/// most, and more only if the network is very busy.
+const PATIENCE: u64 = TICKS_PER_SECOND / 10;
 
-/// The most bytes a single `io_read`/`io_write` moves: the Keep caps a
-/// transfer at `MAX_IO_WORDS` 16-bit words. A frame larger than this is
-/// streamed through the data port in several calls against one remote-DMA
-/// setup, since the card advances its own address as the port is read.
-const IO_CHUNK: usize = abi::MAX_IO_WORDS as usize * 2;
+/// The most bytes that one call moves.
+const AT_ONCE: usize = abi::MAX_IO_WORDS as usize * 2;
 
-/// The NE2000 driver, holding its I/O Writ handle and the card's MAC.
+/// The card doesn't do what it should.
+struct Stuck;
+
 pub struct Ne2000 {
-    io: u64,
+    writ: u64,
     mac: [u8; 6],
-    /// The next ring page the driver will read from.
+    /// The page of the ring to read next.
     next: u8,
 }
 
 impl Ne2000 {
-    /// Bring the card up and return a driver for it, or `None` if it does
-    /// not answer. `io` is the handle of the task's I/O Writ over the
-    /// card's ports.
-    pub fn open(io: u64) -> Option<Ne2000> {
-        let dev = Ne2000 {
-            io,
+    /// Look for the card through the I/O Writ at `writ`, and have it listen.
+    /// None if there is none.
+    pub fn open(writ: u64) -> Option<Ne2000> {
+        let mut card = Ne2000 {
+            writ,
             mac: [0; 6],
-            next: RX_START + 1,
+            next: 0,
         };
-
-        // Reset: the card latches the value read back from its reset port,
-        // then raises ISR.RST. Proceed even if that bit never shows, since
-        // the register init below is what actually configures it.
-        let r = dev.get(RESET)?;
-        dev.put(RESET, r)?;
-        for _ in 0..POLL_LIMIT {
-            if dev.get(ISR)? & ISR_RST != 0 {
-                break;
-            }
-        }
-
-        dev.put(CR, CR_STP | CR_RD_ABORT)?; // stop, page 0, abort DMA
-        dev.put(DCR, 0x49)?; // word-wide, normal, loopback off
-        dev.put(RBCR0, 0)?;
-        dev.put(RBCR1, 0)?;
-        dev.put(RCR, 0x20)?; // monitor: accept nothing while starting
-        dev.put(TCR, 0x02)?; // internal loopback while starting
-        dev.put(TPSR, TX_PAGE)?;
-        dev.put(PSTART, RX_START)?;
-        dev.put(BNRY, RX_START)?;
-        dev.put(PSTOP, RX_STOP)?;
-        dev.put(ISR, 0xFF)?; // clear any latched status
-        dev.put(IMR, 0x00)?; // no interrupts; the driver polls
-
-        // The MAC lives in the card's PROM, read over remote DMA from
-        // address 0. In word mode each byte is doubled, so the six address
-        // bytes are at 0, 2, 4, 6, 8, 10.
-        let mut prom = [0u8; 32];
-        dev.remote_read(0, &mut prom)?;
-        let mut mac = [0u8; 6];
-        for (i, b) in mac.iter_mut().enumerate() {
-            *b = prom[i * 2];
-        }
-
-        // Program the card with its MAC (the receive filter) on page 1.
-        dev.put(CR, CR_STP | CR_RD_ABORT | CR_PAGE1)?;
-        for (i, b) in mac.iter().enumerate() {
-            dev.put(PAR0 + i as u16, *b)?;
-        }
-        for i in 0..8 {
-            dev.put(MAR0 + i, 0)?; // no multicast
-        }
-        dev.put(CURR, RX_START + 1)?;
-
-        // Back to page 0: accept broadcast (unicast to our MAC is accepted
-        // anyway), leave loopback, and start.
-        dev.put(CR, CR_STP | CR_RD_ABORT)?;
-        dev.put(RCR, 0x04)?;
-        dev.put(TCR, 0x00)?;
-        dev.put(CR, CR_STA | CR_RD_ABORT)?;
-        dev.put(ISR, 0xFF)?;
-
-        Some(Ne2000 {
-            io,
-            mac,
-            next: RX_START + 1,
-        })
+        card.find().ok()?;
+        Some(card)
     }
 
-    /// The card's six-byte MAC address.
+    /// The card's address.
     pub fn mac(&self) -> [u8; 6] {
         self.mac
     }
 
-    fn get(&self, port: u16) -> Option<u8> {
-        crate::io_in(self.io, port).ok()
-    }
-
-    fn put(&self, port: u16, value: u8) -> Option<()> {
-        crate::io_out(self.io, port, value).ok()
-    }
-
-    /// Read `out.len()` bytes (an even count) from the card's buffer at
-    /// `addr` over remote DMA.
-    fn remote_read(&self, addr: u16, out: &mut [u8]) -> Option<()> {
-        self.put(RBCR0, out.len() as u8)?;
-        self.put(RBCR1, (out.len() >> 8) as u8)?;
-        self.put(RSAR0, addr as u8)?;
-        self.put(RSAR1, (addr >> 8) as u8)?;
-        self.put(CR, CR_STA | CR_RD_READ)?;
-        for chunk in out.chunks_mut(IO_CHUNK) {
-            crate::io_read(self.io, DATA, chunk).ok()?;
+    fn find(&mut self) -> Result<(), Stuck> {
+        // Where there is no device, every port reads as all ones. Look before
+        // writing anything.
+        if self.get(CR)? == 0xFF {
+            return Err(Stuck);
         }
-        self.wait(ISR_RDC)?;
-        self.put(ISR, ISR_RDC)?;
-        Some(())
+        let any = self.get(RESET)?;
+        self.put(RESET, any)?;
+        self.wait_for(WAS_RESET)?;
+        self.start()?;
+
+        let mut about = [0; ABOUT];
+        self.fetch(0, &mut about)?;
+        let mut once = about.iter().step_by(2).copied();
+        self.mac = core::array::from_fn(|_| once.next().unwrap_or(0));
+        // The address of a group is no card's own.
+        let is_a_card = self.mac != [0; 6] && self.mac[0] & 1 == 0;
+        if !is_a_card || about[28] != b'W' || about[30] != b'W' {
+            return Err(Stuck);
+        }
+        self.start()
     }
 
-    /// Poll until `bit` shows in the interrupt-status register.
-    fn wait(&self, bit: u8) -> Option<()> {
-        for _ in 0..POLL_LIMIT {
-            if self.get(ISR)? & bit != 0 {
-                return Some(());
+    /// Set the card up, with an empty ring, and have it listen.
+    fn start(&mut self) -> Result<(), Stuck> {
+        for (register, value) in [
+            (CR, STOP),
+            (DCR, 0x49), // Data moves in words.
+            (RBCR0, 0),
+            (RBCR1, 0),
+            (RCR, 0x20), // Nothing comes in yet,
+            (TCR, 0x02), // or goes out.
+            (TPSR, SEND_PAGE),
+            (PSTART, RING_START),
+            (BNRY, RING_START),
+            (PSTOP, RING_END),
+            (IMR, 0),
+            (CR, STOP | PAGE_1),
+            (CURR, RING_START + 1),
+        ] {
+            self.put(register, value)?;
+        }
+        for (register, byte) in (PAR..).zip(self.mac) {
+            self.put(register, byte)?;
+        }
+        for register in MAR..MAR + 8 {
+            self.put(register, 0)?;
+        }
+        self.next = RING_START + 1;
+        for (register, value) in [
+            (CR, STOP),
+            (ISR, EVERYTHING),
+            (RCR, 0x04), // What is for this card, or for everyone.
+            (TCR, 0),
+            (CR, START),
+        ] {
+            self.put(register, value)?;
+        }
+        Ok(())
+    }
+
+    /// Send a frame, or lose it, as a network might.
+    pub fn send(&mut self, frame: &[u8]) {
+        if self.try_to_send(frame).is_err() {
+            let _ = self.start();
+        }
+    }
+
+    fn try_to_send(&mut self, frame: &[u8]) -> Result<(), Stuck> {
+        let mut whole = [0; LONGEST];
+        let Some(room) = whole.get_mut(..frame.len()) else {
+            return Ok(());
+        };
+        room.copy_from_slice(frame);
+        let length = frame.len().max(SHORTEST);
+        let whole = &whole[..length.next_multiple_of(2)];
+
+        self.move_data(STORE, u16::from(SEND_PAGE) << 8, whole.len())?;
+        for part in whole.chunks(AT_ONCE) {
+            crate::io_write(self.writ, DATA, part).map_err(|_| Stuck)?;
+        }
+        self.wait_for(MOVED)?;
+
+        let [low, high] = (length as u16).to_le_bytes();
+        self.put(TBCR0, low)?;
+        self.put(TBCR1, high)?;
+        self.put(ISR, SENT | NOT_SENT)?;
+        self.put(CR, SEND)?;
+        // The next frame goes to the same place, so this one has to be out.
+        self.wait_for(SENT | NOT_SENT)
+    }
+
+    /// Take the next frame that came in. Returns its length.
+    pub fn receive(&mut self, room: &mut [u8; LONGEST]) -> Option<usize> {
+        self.next_frame(room).unwrap_or_else(|Stuck| {
+            let _ = self.start();
+            None
+        })
+    }
+
+    fn next_frame(&mut self, room: &mut [u8; LONGEST]) -> Result<Option<usize>, Stuck> {
+        // Once the ring has run over, the card hears nothing more.
+        if self.get(ISR)? & RING_FULL != 0 {
+            return Err(Stuck);
+        }
+        self.put(CR, START | PAGE_1)?;
+        let end = self.get(CURR)?;
+        self.put(CR, START)?;
+        if end == self.next {
+            return Ok(None);
+        }
+
+        let at = u16::from(self.next) << 8;
+        let mut header = [0; HEADER as usize];
+        self.fetch(at, &mut header)?;
+        let [_, next, low, high] = header;
+        // The length counts the header as well.
+        let length = u16::from_le_bytes([low, high]).saturating_sub(HEADER);
+        let words = usize::from(length).next_multiple_of(2);
+        let room = room.get_mut(..words).ok_or(Stuck)?;
+        if !(RING_START..RING_END).contains(&next) {
+            return Err(Stuck);
+        }
+
+        // At the end of the ring it goes on at the start.
+        let start = at + HEADER;
+        let before_end = usize::from((u16::from(RING_END) << 8) - start);
+        let (first, rest) = room.split_at_mut(before_end.min(words));
+        self.fetch(start, first)?;
+        self.fetch(u16::from(RING_START) << 8, rest)?;
+
+        self.next = next;
+        let last_read = if next == RING_START { RING_END } else { next } - 1;
+        self.put(BNRY, last_read)?;
+        Ok(Some(length.into()))
+    }
+
+    /// Read from the card's memory.
+    fn fetch(&self, from: u16, room: &mut [u8]) -> Result<(), Stuck> {
+        if room.is_empty() {
+            return Ok(());
+        }
+        self.move_data(FETCH, from, room.len())?;
+        for part in room.chunks_mut(AT_ONCE) {
+            crate::io_read(self.writ, DATA, part).map_err(|_| Stuck)?;
+        }
+        self.wait_for(MOVED)
+    }
+
+    /// Have the data port lead to `length` bytes of the card's memory.
+    fn move_data(&self, command: u8, at: u16, length: usize) -> Result<(), Stuck> {
+        let ([low, high], [from, page]) = ((length as u16).to_le_bytes(), at.to_le_bytes());
+        self.put(ISR, MOVED)?;
+        self.put(RBCR0, low)?;
+        self.put(RBCR1, high)?;
+        self.put(RSAR0, from)?;
+        self.put(RSAR1, page)?;
+        self.put(CR, command)
+    }
+
+    /// Wait for one of these to happen.
+    fn wait_for(&self, any: u8) -> Result<(), Stuck> {
+        let start = crate::now();
+        loop {
+            for _ in 0..100 {
+                if self.get(ISR)? & any != 0 {
+                    return Ok(());
+                }
+            }
+            if crate::now() - start > PATIENCE {
+                return Err(Stuck);
             }
         }
-        None
     }
 
-    /// Transmit one Ethernet frame. Short frames are padded to the 60-byte
-    /// minimum; frames longer than one buffer page run are refused.
-    pub fn send(&self, frame: &[u8]) -> Option<()> {
-        let len = frame.len().max(MIN_FRAME);
-        let padded = (len + 1) & !1; // the data port moves 16-bit words
-        let mut buf = [0u8; 1536];
-        if padded > buf.len() || frame.len() > buf.len() {
-            return None;
-        }
-        buf[..frame.len()].copy_from_slice(frame);
-
-        // Copy the frame into the card's transmit page over remote DMA.
-        self.put(ISR, ISR_RDC)?;
-        self.put(RBCR0, padded as u8)?;
-        self.put(RBCR1, (padded >> 8) as u8)?;
-        self.put(RSAR0, 0)?; // low byte of TX_PAGE << 8
-        self.put(RSAR1, TX_PAGE)?;
-        self.put(CR, CR_STA | CR_RD_WRITE)?;
-        for chunk in buf[..padded].chunks(IO_CHUNK) {
-            crate::io_write(self.io, DATA, chunk).ok()?;
-        }
-        self.wait(ISR_RDC)?;
-        self.put(ISR, ISR_RDC)?;
-
-        // Fire the transmitter and wait for it to finish, so the next
-        // frame does not overwrite the transmit page mid-send.
-        self.put(TPSR, TX_PAGE)?;
-        self.put(TBCR0, len as u8)?;
-        self.put(TBCR1, (len >> 8) as u8)?;
-        self.put(CR, CR_STA | CR_TXP | CR_RD_ABORT)?;
-        self.wait(ISR_PTX)?;
-        self.put(ISR, ISR_PTX)?;
-        Some(())
+    fn get(&self, register: u16) -> Result<u8, Stuck> {
+        crate::io_in(self.writ, register).map_err(|_| Stuck)
     }
 
-    /// Take the next received frame into `out`, returning its length, or
-    /// `None` if the ring is empty. Reads straight from the card's receive
-    /// ring, following the wrap at its end.
-    pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
-        // The card writes incoming frames at CURR (page 1); when it has
-        // moved past our read pointer there is a frame waiting.
-        self.put(CR, CR_STA | CR_RD_ABORT | CR_PAGE1)?;
-        let curr = self.get(CURR)?;
-        self.put(CR, CR_STA | CR_RD_ABORT)?;
-        if curr == self.next {
-            return None;
-        }
-
-        // Each frame sits behind a 4-byte header: status, next page, and
-        // the total length (header included) little-endian.
-        let addr = u16::from(self.next) << 8;
-        let mut header = [0u8; 4];
-        self.remote_read(addr, &mut header)?;
-        let next_page = header[1];
-        let total = usize::from(u16::from_le_bytes([header[2], header[3]]));
-
-        // Refuse a nonsensical header rather than trust it; just advance.
-        if !(RX_START..RX_STOP).contains(&next_page) || !(18..=1518).contains(&total) {
-            self.advance(next_page.max(RX_START))?;
-            return None;
-        }
-        let frame_len = total - 4;
-        let padded = (frame_len + 1) & !1;
-        let mut buf = [0u8; 1536];
-
-        // Read the frame bytes, following the ring wrap if it crosses the
-        // end. Page boundaries are even, so each half stays word-aligned.
-        let data = addr.wrapping_add(4);
-        let ring_end = u16::from(RX_STOP) << 8;
-        if u32::from(data) + padded as u32 <= u32::from(ring_end) {
-            self.remote_read(data, &mut buf[..padded])?;
-        } else {
-            let first = usize::from(ring_end - data);
-            self.remote_read(data, &mut buf[..first])?;
-            self.remote_read(u16::from(RX_START) << 8, &mut buf[first..padded])?;
-        }
-
-        self.advance(next_page)?;
-        let n = frame_len.min(out.len());
-        out[..n].copy_from_slice(&buf[..n]);
-        Some(frame_len)
-    }
-
-    /// Mark the ring read up to `next_page`: the boundary register lags one
-    /// page behind, wrapping at the ring's start.
-    fn advance(&mut self, next_page: u8) -> Option<()> {
-        self.next = next_page;
-        let bnry = if next_page == RX_START {
-            RX_STOP - 1
-        } else {
-            next_page - 1
-        };
-        self.put(BNRY, bnry)?;
-        self.put(ISR, ISR_PRX)?;
-        Some(())
+    fn put(&self, register: u16, value: u8) -> Result<(), Stuck> {
+        crate::io_out(self.writ, register, value).map_err(|_| Stuck)
     }
 }

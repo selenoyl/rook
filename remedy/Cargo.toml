@@ -12,7 +12,11 @@ bench = false
 [dependencies]
 abi = { path = "../abi" }
 seal = { path = "../seal" }
+tidings = { path = "../tidings" }
 vault = { path = "../vault" }
+
+[dev-dependencies]
+vault = { path = "../vault", features = ["testing"] }
 
 [lints]
 workspace = true

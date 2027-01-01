@@ -1,121 +1,323 @@
 #!/usr/bin/env python3
-"""Two-node network test: two Keeps on one wire talk to each other.
+"""Network test: Rooks on one network become allies, and update each other.
 
-Usage: net_test.py KERNEL
+Usage: net_test.py OLDER NEWER [--text] [--seed NUMBER]
 
-Boots two Keeps linked by QEMU's socket netdev, which carries their
-Ethernet frames between the two processes over a local TCP stream — a
-real wire with another machine on the far end, not QEMU's user network.
-One boots as the server (net=server), the other as the client
-(net=client); Gabriel drives the NE2000 in ring 3 on each. The test
-passes when both report success and QEMU exits 33 (the Keep's success
-status) for each.
+Boots two kernel images in QEMU, types at both, and reads both screens back.
+`make` builds them first: the NEWER one is the same Rook, as a release that
+is yet to come. The network between them is in this program. It loses frames,
+repeats them and mixes them up, the same way each time for the same seed, and
+it remembers what was said, so that the test can tell when a Rook should have
+kept quiet.
 
-The server is started first and given a moment to begin listening before
-the client connects.
+There are bad allies too. Those are tidings/examples/ally.rs, which talks as
+a Rook does, but offers whatever it is told to.
 """
+import argparse
+import heapq
 import os
+import random
+import re
+import select
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from functools import partial
 
-TIMEOUT = 40
-PASSED = 33
+from machine import NEXT, RELEASE, ROOT, TRIAL_TIMEOUT, UPDATES, Bench, answers, last_line, run, shows
 
-SERVER_MAC = "52:54:00:00:00:01"
-CLIENT_MAC = "52:54:00:00:00:02"
+ALLY = os.path.join(ROOT, "target/x86_64-unknown-linux-gnu/release/examples/ally")
+# What the network does to a frame, and how often.
+LOST, REPEATED, LATE = 0.08, 0.05, 0.15
+# The most a late one is late, in seconds.
+LATEST = 0.05
+# Rooks talk to each other on this UDP port: see tidings/src/wire.rs.
+PORT = 7665
 
-SERVER_LINES = [
-    "[gabriel] gabriel: server up, listening for a Rook on the wire",
-    "[gabriel] gabriel: server completed the Drawbridge handshake, authenticated the client",
-    "[gabriel] gabriel: Courier carries application data between two Rook machines",
-    "[keep] user: gabriel carried traffic on a real link",
-]
-CLIENT_LINES = [
-    "[gabriel] gabriel: ARP reply, server 10.9.0.1 is at",
-    "[gabriel] gabriel: client completed the Drawbridge handshake, authenticated the server",
-    "[gabriel] gabriel: Courier round-trip complete between two Rook machines",
-    "[keep] user: gabriel carried traffic on a real link",
-]
+CASTLING_TIMEOUT = 60
+UPDATE_TIMEOUT = 120
+# For so many seconds after castling, one of the two may ask whether the last
+# message arrived: see tidings/src/castling.rs.
+AFTER_CASTLING = 10
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+class Network(threading.Thread):
+    """Carries Ethernet frames between everyone who is plugged in."""
+
+    def __init__(self, seed):
+        super().__init__(daemon=True)
+        # Or it waits long for its turn, while the other thread reads a screen.
+        sys.setswitchinterval(0.001)
+        self.random = random.Random(seed)
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind(("127.0.0.1", 0))
+        self.port = self.socket.getsockname()[1]
+        self.ports = []
+        self.said = []
+        # Whether it does to frames what a bad network does.
+        self.bad = True
+        self.closed = False
+        self.start()
+
+    def plug_in(self):
+        """A port of this computer for someone new."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 0))
+            self.ports.append(s.getsockname()[1])
+        return self.ports[-1]
+
+    def run(self):
+        under_way, count = [], 0
+        while not self.closed:
+            wait = max(0, under_way[0][0] - time.time()) if under_way else 0.1
+            if select.select([self.socket], [], [], wait)[0]:
+                frame, (_, sender) = self.socket.recvfrom(65536)
+                self.said.append(frame)
+                for port in self.ports:
+                    if port == sender or self.chance(LOST):
+                        continue
+                    for _ in range(1 + self.chance(REPEATED)):
+                        delay = self.random.uniform(0, LATEST) if self.chance(LATE) else 0
+                        count += 1
+                        heapq.heappush(under_way, (time.time() + delay, count, port, frame))
+            while under_way and under_way[0][0] <= time.time():
+                _, _, port, frame = heapq.heappop(under_way)
+                self.socket.sendto(frame, ("127.0.0.1", port))
+
+    def chance(self, of):
+        return self.bad and self.random.random() < of
+
+    def stays_quiet(self, seconds=1, after=()):
+        """Whether nobody says a word, even if a stranger sends them all of these frames."""
+        before = len(self.said)
+        for frame in after:
+            for port in self.ports:
+                self.socket.sendto(frame, ("127.0.0.1", port))
+            time.sleep(0.005)
+        time.sleep(seconds)
+        return len(self.said) == before
+
+    def close(self):
+        self.closed = True
+        self.join()
+        self.socket.close()
 
 
-def qemu(kernel, role, mac, sockarg, log):
-    if os.path.exists(log):
-        os.remove(log)
-    return subprocess.Popen(
-        [
-            "qemu-system-x86_64", "-cpu", "max", "-kernel", kernel,
-            "-append", f"net={role}", "-m", "128M", "-display", "none",
-            "-no-reboot", "-serial", f"file:{log}",
-            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-            "-netdev", f"socket,id=n0,{sockarg}",
-            "-device", f"ne2k_isa,netdev=n0,mac={mac}",
-        ]
-    )
+class Town:
+    """A network, and everyone on it. It starts them, and in the end it stops them."""
+
+    def __init__(self, args):
+        self.args = args
+        self.network = Network(args.seed)
+        self.benches, self.allies = [], []
+        self.work = tempfile.mkdtemp(prefix="rook-town-")
+
+    def rook(self, image):
+        """A machine that starts with this image, and has an empty Vault."""
+        number, port = len(self.benches) + 1, self.network.plug_in()
+        args = argparse.Namespace(image=image, text=self.args.text, vga="std")
+        bench = Bench(args, [
+            "-netdev", f"socket,id=net,udp=127.0.0.1:{self.network.port},localaddr=127.0.0.1:{port}",
+            "-device", f"ne2k_isa,netdev=net,mac={card(number).hex(':')}"])
+        self.benches.append(bench)
+        bench.make_vault()
+        return bench
+
+    def ally(self, package, *how):
+        """Someone who castles at once, and then offers this package."""
+        ally = subprocess.Popen([ALLY, str(self.network.plug_in()), str(self.network.port), package, *how],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.allies.append(ally)
+        return ally
+
+    def report(self):
+        return [line for bench in self.benches for line in bench.report()]
+
+    def clean_up(self):
+        for bench in self.benches:
+            bench.clean_up()
+        for ally in self.allies:
+            ally.kill()
+            ally.communicate()
+        self.network.close()
+        os.rmdir(self.work)
 
 
-def wait(proc, deadline):
-    try:
-        proc.wait(timeout=max(0.1, deadline - time.time()))
-        return proc.returncode
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        return None
+def card(number):
+    """The hardware address of a machine's network card."""
+    return bytes([0x52, 0x54, 0, 0x12, 0x34, number])
 
 
-def read(log):
-    return open(log, errors="replace").read() if os.path.exists(log) else ""
+def checksum(data):
+    total = sum(int.from_bytes(data[i:i + 2].ljust(2, b"\0"), "big") for i in range(0, len(data), 2))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total & 0xFFFF).to_bytes(2, "big")
 
 
-def check(name, status, output, want_lines):
-    problems = []
-    if status is None:
-        problems.append(f"timed out after {TIMEOUT}s")
-    elif status != PASSED:
-        problems.append(f"exit status {status}, expected {PASSED}")
-    problems += [f"missing {line!r}" for line in want_lines if line not in output]
-    if problems:
-        print(f"FAIL  {name}")
-        for p in problems:
-            print(f"      {p}")
-        return 1
-    print(f"ok    {name}")
-    return 0
+def strange_frames(number):
+    """What a stranger might try on the machine with this number."""
+    everyone, its, mine = b"\xff" * 6, card(number), b"\x02" * 6
+    address, my_address = bytes([169, 254, 0x35, number]), bytes([169, 254, 1, 2])
+
+    def ipv4(protocol, payload):
+        start = bytes([0x45, 0]) + (20 + len(payload)).to_bytes(2, "big") + bytes([0, 0, 0x40, 0, 64, protocol])
+        end = my_address + address
+        return start + checksum(start + end) + end + payload
+
+    def udp(port, payload):
+        header = port.to_bytes(2, "big") * 2 + (8 + len(payload)).to_bytes(2, "big")
+        return header + checksum(my_address + address + b"\0\x11" + header[4:] + header + payload) + payload
+
+    # Who has this address? And, are you there?
+    yield everyone + mine + b"\x08\x06" + bytes([0, 1, 8, 0, 6, 4, 0, 1]) + mine + my_address + bytes(6) + address
+    ping = b"\x08\0" + checksum(b"\x08\0\0\0\0\1\0\1") + b"\0\1\0\1"
+    # A port nobody listens on, and every kind of thing that Rooks say.
+    datagrams = [udp(53, b"?")] + [udp(PORT, bytes([1, kind]) + bytes(size)) for kind in range(1, 6)
+                                   for size in (0, 24, 48, 1034)]
+    for to in (its, everyone):
+        for packet in [ipv4(1, ping), *(ipv4(17, datagram) for datagram in datagrams)]:
+            yield to + mine + b"\x08\0" + packet
+
+
+def code(machine):
+    """Wait for a machine to ask about the code, and return it."""
+    asks = lambda lines: last_line(lines).startswith("Does the other Rook show the same? (y/n)")
+    if machine.wait_for(asks, CASTLING_TIMEOUT):
+        return next((line.strip() for line in machine.screen() if re.fullmatch(r" +\d{3} \d{3}", line)), None)
+    return None
+
+
+def uptime(machine):
+    """The seconds since a machine started, by its own clock. That runs slow when this computer is busy."""
+    machine.ask("uptime\n", "h ")
+    times = (re.search(r"(\d+)h (\d+)m (\d+)s", line) for line in machine.screen())
+    hours, minutes, seconds = next(map(int, time.groups()) for time in times if time)
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def castle(older, newer, answer):
+    """Castle on both machines, and give them both this answer. Returns the code if it was the same."""
+    older.type("clear\ncastle tower\n")
+    newer.type("clear\ncastle cottage\n")
+    codes = [code(older), code(newer)]
+    older.type(answer)
+    newer.type(answer)
+    return codes[0] if codes[0] == codes[1] else None
+
+
+def befriend(machine, name, ally):
+    """Castle with someone who does so already. Returns whether it worked."""
+    machine.type(f"clear\ncastle {name}\n")
+    same = code(machine) == ally.stdout.readline().strip()
+    machine.type("y")
+    return same and machine.wait_for(answers(f"{name} is an ally now"))
+
+
+# The parts of the test. Each yields its steps: a name, and whether it worked.
+
+
+def castling(town):
+    """Two Rooks meet, and nobody else learns that they are there."""
+    (old, old_up), (new, new_up) = town.rook(town.args.older).boot(), town.rook(town.args.newer).boot()
+    network, strange = town.network, [*strange_frames(1), *strange_frames(2)]
+    yield "two Rooks start, and one is newer", old_up and new_up and old.ask("about\n", f"Rook {RELEASE}") and new.ask(
+        "about\n", f"Rook {NEXT}")
+    yield "neither says a word to the network, nor to strangers", not network.said and network.stays_quiet(after=strange)
+    yield "there are no allies yet, and so no updates", old.ask("allies\n", "no allies yet") and old.ask(
+        "update\n", "there are no allies to ask")
+    old.type("clear\ncastle tower\n")
+    waits = old.wait_for(shows("Ctrl-C stops"))
+    time.sleep(1)
+    old.press("ctrl-c")
+    yield "one that castles alone calls out, until Ctrl-C ends it", waits and old.wait_for(
+        answers("^C")) and network.said and network.stays_quiet()
+
+    first = castle(old, new, "n")
+    yield "two that castle find each other, and show the same code", first is not None
+    yield "without a yes, nothing is kept", all(
+        m.wait_for(answers("Nothing was kept.")) and m.ask("allies\n", "no allies yet") for m in (old, new))
+    second = castle(old, new, "y")
+    yield "the next code is another one", second not in (None, first)
+    yield "after a yes on both they are allies", old.wait_for(answers("tower is an ally now")) and new.wait_for(
+        answers("cottage is an ally now"))
+    yield "and still say nothing to strangers", network.stays_quiet(after=strange)
+    yield "one that was forgotten gets no answer any more", old.ask(
+        "forget tower\n", "tower is no ally any more") and new.ask("update\n", "the ally doesn't answer")
+    yield "and is off the list", old.ask("allies\n", "no allies yet")
+
+
+def updating(town):
+    """The older one gets its update from the newer one, and keeps it."""
+    place = town.rook(town.args.older)
+    (old, old_up), (new, new_up) = place.boot(), town.rook(town.args.newer).boot()
+    yield "two more become allies", old_up and new_up and castle(old, new, "y") and old.wait_for(
+        answers("tower is an ally now")) and new.wait_for(answers("cottage is an ally now"))
+    castled = [uptime(m) for m in (old, new)]
+    newest = f"Nobody has a newer one than release {NEXT}"
+    yield "the newer one has nobody to update from", new.ask("update\n", newest) and any(
+        line.split() == ["cottage", "has", RELEASE] for line in new.screen())
+    old.type("clear\nupdate\n")
+    yield "the older one gets the newer release from its ally", old.wait_for(
+        answers(f"The shell is now release {NEXT}."), UPDATE_TIMEOUT) and old.ask("about\n", f"Rook {NEXT}")
+    yield "and there is nothing newer after that", old.ask("update\n", newest)
+    for m, then in zip((old, new), castled):
+        while uptime(m) <= then + AFTER_CASTLING:
+            time.sleep(0.5)
+    yield "all that they ever said, said again by a stranger, gets no answer", town.network.stays_quiet(
+        after=list(town.network.said))
+    old, up = place.boot()
+    yield "the new release is still there after a power cut", up and old.ask("about\n", f"Rook {NEXT}")
+    old.type("clear\ncrash\n")
+    yield "and after a fall", old.wait_for(answers("Falls so far: 1.")) and old.ask("about\n", f"Rook {NEXT}")
+    yield "and they still know each other", old.ask("allies\n", "  tower") and old.ask("update\n", newest) and new.ask(
+        "update\n", newest)
+
+
+def bad_allies(town):
+    """One changes the release on its way, and one is gone halfway."""
+    town.network.bad = False
+    good, forged = os.path.join(UPDATES, "shell"), os.path.join(town.work, "forged")
+    package = bytearray(open(good, "rb").read())
+    package[-1] ^= 1
+    with open(forged, "wb") as f:
+        f.write(package)
+    m, up = town.rook(town.args.older).boot()
+    allies = [("forger", [forged]), ("leaver", [good, "leaves"]), ("friend", [good])]
+    yield "three others become allies", up and all(befriend(m, name, town.ally(*how)) for name, how in allies)
+    os.remove(forged)
+    m.type("clear\nupdate\n")
+    yield "one that changed the release is refused", m.wait_for(shows("What forger sent was refused: "), UPDATE_TIMEOUT)
+    yield "one that is gone halfway is missed", m.wait_for(shows("leaver doesn't answer any more"), UPDATE_TIMEOUT)
+    yield "and the third one has the release", m.wait_for(
+        answers(f"The shell is now release {NEXT}."), UPDATE_TIMEOUT) and m.ask("about\n", f"Rook {NEXT}")
+
+
+def silent_release(town):
+    """A release that the Round Table sealed, and that doesn't work."""
+    town.network.bad = False
+    m, up = town.rook(town.args.older).boot()
+    yield "one more becomes an ally", up and befriend(m, "friend", town.ally(os.path.join(UPDATES, "silent")))
+    m.type("clear\nupdate\n")
+    yield "a release that never checks in makes way for the old one", m.wait_for(
+        answers(f"Raphael went back to release {RELEASE}."), UPDATE_TIMEOUT + TRIAL_TIMEOUT)
+    yield "which works as before", m.ask("about\n", f"Rook {RELEASE}") and m.ask("allies\n", "  friend")
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    kernel = sys.argv[1]
-    log_dir = os.path.join(os.path.dirname(os.path.abspath(kernel)), "test-logs")
-    os.makedirs(log_dir, exist_ok=True)
-    server_log = os.path.join(log_dir, "net-server.log")
-    client_log = os.path.join(log_dir, "net-client.log")
-
-    port = free_port()
-    server = qemu(kernel, "server", SERVER_MAC, f"listen=127.0.0.1:{port}", server_log)
-    time.sleep(2)  # let the server bind and begin listening
-    client = qemu(kernel, "client", CLIENT_MAC, f"connect=127.0.0.1:{port}", client_log)
-
-    deadline = time.time() + TIMEOUT
-    client_status = wait(client, deadline)
-    server_status = wait(server, deadline)
-
-    failures = 0
-    failures += check("server: handshake and Courier with the client over a real wire", server_status, read(server_log), SERVER_LINES)
-    failures += check("client: handshake and Courier with the server over a real wire", client_status, read(client_log), CLIENT_LINES)
-    if failures:
-        print(f"      server log: {server_log}")
-        print(f"      client log: {client_log}")
-    print(f"{2 - failures} of 2 network nodes passed")
-    sys.exit(1 if failures else 0)
+    parser = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1].removeprefix("Usage: "))
+    parser.add_argument("older")
+    parser.add_argument("newer")
+    parser.add_argument("--text", action="store_true")
+    parser.add_argument("--seed", type=int, default=1)
+    args = parser.parse_args()
+    passed = run([castling, updating, bad_allies, silent_release], partial(Town, args))
+    if passed is None:
+        sys.exit(1)
+    print(f"all {passed} network steps passed")
 
 
 if __name__ == "__main__":

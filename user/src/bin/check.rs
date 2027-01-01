@@ -13,6 +13,7 @@
 //!   handle 3  an Update Writ for the peer
 //!   handle 4  a Restart Writ for a third copy, which the peer leaves waiting
 //!   handle 5  read the ward's image, to swap the peer for
+//!   handle 6  ask Gabriel
 //!
 //! The peer's one Writ is to listen at handle 0, and the third copy's to ask
 //! the peer, at handle 0 too.
@@ -23,6 +24,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use user::abi::{MAX_IMAGE, MAX_LOG, MAX_MESSAGE, MAX_PART, RELEASE, arg, call, check, status};
+use user::allies::{self, Trouble};
 use user::angels::{self, MAX_LIST, State, angels};
 use user::console::Console;
 use user::files::{self, Area, Name, PART};
@@ -34,6 +36,7 @@ const PEER: u64 = 2;
 const UPDATE: u64 = 3;
 const LEFT: u64 = 4;
 const WARD: u64 = 5;
+const GABRIEL: u64 = 6;
 /// A handle the Keep put no Writ at.
 const NO_WRIT: u64 = 7;
 /// Where the peer listens, and where the third copy asks it.
@@ -110,8 +113,9 @@ fn run_checks(devices: bool) -> Result<(), &'static str> {
     supervisor(devices)?;
     if devices {
         vault()?;
+        network()?;
     } else {
-        let _ = user::log("vault: skipped on this boot, which assumes no disk");
+        let _ = user::log("vault and gabriel: skipped, as this boot assumes no devices");
     }
     Ok(())
 }
@@ -620,5 +624,21 @@ fn vault() -> Result<(), &'static str> {
         "other programs' files are out of reach",
     )?;
     let _ = user::log("vault: read a file, and wrote and removed one of 100,000 bytes");
+    Ok(())
+}
+
+/// Gabriel drives the network card. Whom he knows is nobody else's business.
+fn network() -> Result<(), &'static str> {
+    let gabriel = allies::through(GABRIEL);
+    expect(gabriel.card() == Ok(()), "Gabriel drives the network card")?;
+    let name = Name::new(b"stranger").map_err(|_| "a good name")?;
+    expect(
+        gabriel.ally(0) == Err(Trouble::NotAllowed)
+            && gabriel.castle(name) == Err(Trouble::NotAllowed)
+            && gabriel.forget(name) == Err(Trouble::NotAllowed)
+            && gabriel.offer(0, name) == Err(Trouble::NotAllowed),
+        "Gabriel's allies are out of reach",
+    )?;
+    let _ = user::log("gabriel: he drives the network card, and keeps his allies to himself");
     Ok(())
 }

@@ -41,7 +41,7 @@ fn trouble(what: &str, why: Error) {
 }
 
 /// The name in `text`, or None after saying what is wrong with it.
-fn name_in(text: &str) -> Option<Name> {
+pub fn name_in(text: &str) -> Option<Name> {
     Name::new(text.as_bytes())
         .inspect_err(|&why| trouble("", why))
         .ok()

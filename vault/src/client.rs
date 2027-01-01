@@ -1,9 +1,9 @@
 //! The other side of [`service`](crate::service): asking the Vault for
 //! files, whole or in parts.
 
-use crate::bytes::Reader;
 use crate::service::{Info, Listed, MAX_MESSAGE, PART, Question};
 use crate::{Area, Error, Name};
+use gatehouse::Reader;
 
 /// Carries a question to the Vault and the answer back into `room`. Returns
 /// the answer's length, or None if there was none.

@@ -1,8 +1,8 @@
 //! The muster: who takes a post at boot, and what each of them may do.
 //!
 //! What a boot is for is on the command line: the shell, the self-check with
-//! its services, the network demo, or one of the tests. The Keep gives out
-//! every Writ here, before anything runs, and none after.
+//! its services, or one of the tests. The Keep gives out every Writ here,
+//! before anything runs, and none after.
 
 #![forbid(unsafe_code)]
 
@@ -12,11 +12,15 @@ use crate::garrison::{self, Recruit};
 use crate::sched::{self, Writ};
 use crate::{fail_closed, programs};
 
-/// Where each service listens: Michael, the Vault, and the other side of the
-/// self-check's messages.
+/// Where each service listens: the angels, and the other side of the
+/// self-check's messages. The shell asks them all, Raphael asks Gabriel and
+/// the Vault, and Gabriel the Vault. So nobody ever waits for someone who
+/// waits for them.
 const MICHAEL_EP: usize = 0;
 const VAULT_EP: usize = 1;
 const PEER_EP: usize = 2;
+const RAPHAEL_EP: usize = 3;
+const GABRIEL_EP: usize = 4;
 
 /// Michael's handles: where he listens, and then a Restart Writ for each
 /// angel on his roster (`ROSTER` in user/src/angels.rs).
@@ -51,29 +55,17 @@ pub enum Watch {
     Peace,
     /// The shell has the screen.
     Shell,
-    /// The self-check, and Gabriel too if he is to prove the network.
-    Checks {
-        check: usize,
-        gabriel: Option<usize>,
-    },
+    /// The self-check.
+    Checks(usize),
     /// A task that crashes, which must not trouble Michael.
     Crash { check: usize, michael: usize },
     /// An angel that falls once, and ends well after Michael raises it.
     Healing(usize),
-    /// Gabriel, alone on the network.
-    Network(usize),
 }
 
 /// Give everyone this boot needs a post.
 pub fn muster(boot: &BootInfo, frames: &mut Frames) -> Watch {
     let mut hall = Hall { frames };
-    if let Some(role) = boot.value("net") {
-        return Watch::Network(hall.gabriel(match role {
-            "server" => abi::gabriel::SERVER,
-            "client" => abi::gabriel::CLIENT,
-            _ => abi::gabriel::DHCP,
-        }));
-    }
 
     // Michael comes first.
     let michael = hall.stand("michael", programs::MICHAEL, 0, &[MICHAEL_LISTENS]);
@@ -101,8 +93,9 @@ pub fn muster(boot: &BootInfo, frames: &mut Frames) -> Watch {
         _ => {}
     }
 
-    // What a person meets: the shell, with the Vault for its files, and
-    // Raphael to pick the version it runs. Michael is there if one falls.
+    // What a person meets: the shell, with the Vault for its files, Gabriel
+    // for the network, and Raphael to pick the version it runs. Michael is
+    // there if one falls.
     if boot.has_word("shell") {
         let ask = |endpoint| Writ::Ask {
             endpoint,
@@ -113,15 +106,26 @@ pub fn muster(boot: &BootInfo, frames: &mut Frames) -> Watch {
             Writ::Console,
             ask(MICHAEL_EP),
             ask(VAULT_EP),
+            ask(RAPHAEL_EP),
+            ask(GABRIEL_EP),
         ];
         let shell = hall.hold("shell", programs::SHELL, 0, &writs);
         watch_over(SHELL_POST, shell);
         watch_over(VAULT_POST, hall.vault());
-        let ask_vault = Writ::Ask {
-            endpoint: VAULT_EP,
+        watch_over(GABRIEL_POST, hall.gabriel());
+        let ask = |endpoint| Writ::Ask {
+            endpoint,
             badge: abi::badge::RAPHAEL,
         };
-        let writs = [ask_vault, Writ::Console, Writ::Update { slot: shell }];
+        let writs = [
+            ask(VAULT_EP),
+            Writ::Console,
+            Writ::Update { slot: shell },
+            Writ::Listen {
+                endpoint: RAPHAEL_EP,
+            },
+            ask(GABRIEL_EP),
+        ];
         let raphael = hall.stand("raphael", programs::RAPHAEL, 0, &writs);
         watch_over(RAPHAEL_POST, raphael);
         return Watch::Shell;
@@ -130,20 +134,12 @@ pub fn muster(boot: &BootInfo, frames: &mut Frames) -> Watch {
     // The self-check, and the services it checks. On a plain PC or virtual
     // machine (`console`) it assumes neither a disk nor a network card.
     if boot.has_word("console") {
-        let check = hall.check(abi::check::CONSOLE);
-        return Watch::Checks {
-            check,
-            gabriel: None,
-        };
+        return Watch::Checks(hall.check(abi::check::CONSOLE));
     }
     let check = hall.check(abi::check::CALLS);
     watch_over(VAULT_POST, hall.vault());
-    let gabriel = hall.gabriel(abi::gabriel::DHCP);
-    watch_over(GABRIEL_POST, gabriel);
-    Watch::Checks {
-        check,
-        gabriel: Some(gabriel),
-    }
+    watch_over(GABRIEL_POST, hall.gabriel());
+    Watch::Checks(check)
 }
 
 /// Where they gather: whoever takes a post gets the frames they run in here.
@@ -226,6 +222,7 @@ impl Hall<'_> {
             Writ::Update { slot: peer },
             Writ::Restart { slot: left },
             Writ::File(programs::WARD),
+            ask(GABRIEL_EP),
         ];
         self.stand("check", image, role, &writs)
     }
@@ -235,7 +232,18 @@ impl Hall<'_> {
         self.stand("vault", programs::VAULT, 0, &[DISK_PORTS, listen])
     }
 
-    fn gabriel(&mut self, role: u64) -> usize {
-        self.stand("gabriel", programs::GABRIEL, role, &[NETWORK_PORTS])
+    fn gabriel(&mut self) -> usize {
+        let writs = [
+            NETWORK_PORTS,
+            Writ::Listen {
+                endpoint: GABRIEL_EP,
+            },
+            Writ::Ask {
+                endpoint: VAULT_EP,
+                badge: abi::badge::GABRIEL,
+            },
+            Writ::File(programs::SHELL_PACKAGE),
+        ];
+        self.stand("gabriel", programs::GABRIEL, 0, &writs)
     }
 }

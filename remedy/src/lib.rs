@@ -1,13 +1,13 @@
 //! Remedy: sealed updates, tried before they are trusted.
 //!
 //! This is what Raphael goes by. Each program he looks after has the release
-//! that came with the boot image, and may have a newer one in the Vault. He
-//! picks the newest that may run, and this crate says which that is.
+//! that came with the boot image, and may have a newer one in the Vault. When
+//! the machine starts he picks the newest that may run, and when he is asked
+//! to, he gets one that is newer still from an ally (see `update`).
 //!
-//! **Sealed.** A release from the Vault runs only if enough of the Round
-//! Table signed it, for this program and this version of the Keep's calls.
-//! What is compared with the seal is the Keep's own hash of the image it
-//! would run.
+//! **Sealed.** Such a release runs only if enough of the Round Table signed
+//! it, for this program and this version of the Keep's calls. What is
+//! compared with the seal is the Keep's own hash of the image it would run.
 //!
 //! **Never back.** The ledger holds a counter for each program: the newest
 //! release that has worked here. Nothing older starts again, whoever signed
@@ -34,8 +34,10 @@
 )]
 
 mod package;
+mod update;
 
 pub use package::{Package, Refusal};
+pub use update::{Allies, Event, Outcome};
 
 use abi::{HASH_LEN, RELEASE, Release, TICKS_PER_SECOND, arg, status};
 use core::fmt::Arguments;

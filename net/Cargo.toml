@@ -1,6 +1,6 @@
 [package]
 name = "net"
-description = "Rook's packet framing: Ethernet, ARP, IPv4 and UDP, parsed and built under the Gatehouse rules"
+description = "Packets: Ethernet, IPv4 and UDP, read and written"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -8,6 +8,9 @@ publish = false
 [lib]
 test = true
 bench = false
+
+[dependencies]
+gatehouse = { path = "../gatehouse" }
 
 [lints]
 workspace = true

@@ -179,7 +179,7 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
             banner::keep_loading();
             sched::become_idle()
         }
-        Watch::Checks { check, gabriel } => {
+        Watch::Checks(check) => {
             let passed = outcome_of(check) == Outcome::Exited(0);
             kprintln!(
                 "[keep] user: the ring-3 test program {}",
@@ -189,8 +189,7 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
                     "FAILED"
                 }
             );
-            // Gabriel drives the network card meanwhile.
-            report(check_ok, passed, gabriel.is_none_or(wait_for_gabriel))
+            report(check_ok, passed)
         }
         Watch::Crash { check, michael } => {
             let passed = outcome_of(check) == Outcome::Faulted && sched::is_alive(michael);
@@ -202,7 +201,7 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
                     "should have crashed, and only itself"
                 }
             );
-            report(check_ok, passed, true)
+            report(check_ok, passed)
         }
         Watch::Healing(angel) => {
             while outcome_of(angel) != Outcome::Exited(0) {
@@ -213,11 +212,6 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
             );
             arch::qemu::exit(arch::qemu::EXIT_SUCCESS);
         }
-        Watch::Network(gabriel) => arch::qemu::exit(if wait_for_gabriel(gabriel) {
-            arch::qemu::EXIT_SUCCESS
-        } else {
-            arch::qemu::EXIT_FAILURE
-        }),
     }
 }
 
@@ -237,15 +231,14 @@ fn outcome_of(slot: usize) -> Outcome {
 
 /// Say whether ring 3 works, on the screen too, and in self-test mode end
 /// the run. Stop if anything failed.
-fn report(check_ok: bool, ring3: bool, network: bool) -> ! {
+fn report(check_ok: bool, ring3: bool) -> ! {
     kprintln!(
         "[keep] user: ring 3 {}",
         if ring3 { "works" } else { "FAILED" }
     );
     banner::draw_checks(check_ok, Some(ring3));
-    let passed = ring3 && network;
     if SELFTEST.load(Ordering::Relaxed) {
-        let selftest = BOOT_OK.load(Ordering::Relaxed) && passed;
+        let selftest = BOOT_OK.load(Ordering::Relaxed) && ring3;
         kprintln!(
             "[keep] selftest: {}",
             if selftest { "passed" } else { "failed" }
@@ -256,7 +249,7 @@ fn report(check_ok: bool, ring3: bool, network: bool) -> ! {
             arch::qemu::EXIT_FAILURE
         });
     }
-    if !passed {
+    if !ring3 {
         fail_closed();
     }
     kprintln!("[keep] all quiet. Drawbridge raised.");
@@ -346,31 +339,6 @@ fn setup_timer() -> u32 {
             fail_closed();
         }
     }
-}
-
-/// Wait for Gabriel to finish driving the network card and report how it
-/// went, returning whether he exited cleanly. He bounds his own polling to
-/// a couple of seconds, so this waits generously but not forever; never
-/// finishing counts as a failure rather than hanging the machine.
-fn wait_for_gabriel(gabriel: usize) -> bool {
-    const WAIT_TICKS: u64 = 25 * TICKS_PER_SECOND;
-    for _ in 0..WAIT_TICKS {
-        if let Some(outcome) = sched::outcome(gabriel) {
-            let ok = outcome == Outcome::Exited(0);
-            kprintln!(
-                "[keep] user: gabriel {}",
-                if ok {
-                    "carried traffic on a real link"
-                } else {
-                    "could not use the network"
-                }
-            );
-            return ok;
-        }
-        arch::cpu::wait_for_interrupt();
-    }
-    kprintln!("[keep] user: gabriel did not finish in time");
-    false
 }
 
 /// The kernel-task-stack test: recurse until the task's stack runs out.

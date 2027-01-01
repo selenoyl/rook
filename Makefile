@@ -19,17 +19,21 @@ QEMU     := qemu-system-x86_64 -cpu max -m 128M -no-reboot
 DRIVE    := -drive file=$(DISK),format=raw,if=ide
 NET      := -netdev user,id=n0 -device ne2k_isa,netdev=n0
 
+RELEASE  := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
 # What the tests update to: a release that is yet to come.
 NEXT     := 99.0.0
+NEXT_DIR := target/next/x86_64-unknown-none/release
 UPDATES  := build/updates
 
-.PHONY: all build user updates run test boot-test net-test shell-test text-test iso-test check screen iso run-iso disk clean FORCE
+.PHONY: all build user updates ally run test boot-test net-test shell-test text-test iso-test check screen iso run-iso disk clean FORCE
 
 all: build
 
-# The user programs are built first: the Keep embeds their ELF images.
+# The user programs are built first: the Keep embeds their ELF images. The
+# shell's is sealed like an update, so that other machines can have it.
 user:
 	cargo build --release -p user
+	$(SEAL) shell $(RELEASE) $(USER_DIR)/shell $(USER_DIR)/shell.package
 
 # The boot image is a flat binary of the ELF file, starting at 1 MiB; its
 # Multiboot header says where everything goes. The ELF file keeps the
@@ -53,13 +57,17 @@ $(TEST_DISK): FORCE
 	mkdir -p build
 	$(MKVAULT) $(TEST_DISK)
 
-# Updates for the tests, sealed by the development Round Table: the shell as
-# a later release, and a program that starts and then does nothing.
+# What the tests update to, sealed by the development Round Table: the shell
+# as a later release, a program that starts and then does nothing, and a boot
+# image of that later release.
 updates: user
 	mkdir -p $(UPDATES)
-	ROOK_RELEASE=$(NEXT) CARGO_TARGET_DIR=target/next cargo build --release -p user --bin shell
-	$(SEAL) shell $(NEXT) target/next/x86_64-unknown-none/release/shell $(UPDATES)/shell
 	$(SEAL) shell $(NEXT) $(USER_DIR)/ward $(UPDATES)/silent
+	ROOK_RELEASE=$(NEXT) CARGO_TARGET_DIR=target/next cargo build --release -p user
+	$(SEAL) shell $(NEXT) $(NEXT_DIR)/shell $(NEXT_DIR)/shell.package
+	cp $(NEXT_DIR)/shell.package $(UPDATES)/shell
+	ROOK_USER_DIR=$(abspath $(NEXT_DIR)) CARGO_TARGET_DIR=target/next cargo build --release -p keep
+	objcopy -O binary $(NEXT_DIR)/keep $(UPDATES)/keep.bin
 
 run: build $(DISK)
 	$(QEMU) -kernel $(IMAGE) $(DRIVE) $(NET) -serial stdio
@@ -67,19 +75,25 @@ run: build $(DISK)
 check:
 	cargo fmt --check
 	cargo clippy --release -- -D warnings
-	cargo clippy --release -p seal -p vault --examples --target $(HOST) -- -D warnings
-	cargo test -p abi -p courier -p crypto -p drawbridge -p net -p remedy -p seal -p signet -p vault --target $(HOST)
+	cargo clippy --release -p seal -p tidings -p vault --examples --target $(HOST) -- -D warnings
+	cargo test -p abi -p courier -p crypto -p drawbridge -p gatehouse -p net -p remedy -p seal -p signet -p tidings -p vault --target $(HOST)
 	python3 tools/check.py
 
-# The QEMU suites don't depend on each other, so they run together.
-test: build check updates $(TEST_DISK)
-	$(MAKE) --no-print-directory -j4 --output-sync=target boot-test net-test shell-test text-test
+# A stand-in for another Rook, for the network test.
+ally:
+	cargo build --release -p tidings --example ally --target $(HOST)
+
+# The QEMU suites don't depend on each other, so they run together. But with
+# all four at once, the clocks of so many machines may fall behind.
+test: build check updates ally $(TEST_DISK)
+	python3 tools/stack.py
+	$(MAKE) --no-print-directory -j3 --output-sync=target boot-test net-test shell-test text-test
 
 boot-test:
 	python3 tests/boot_test.py $(IMAGE) $(TEST_DISK)
 
 net-test:
-	python3 tests/net_test.py $(IMAGE)
+	python3 tests/net_test.py $(IMAGE) $(UPDATES)/keep.bin
 
 shell-test:
 	python3 tests/shell_test.py $(IMAGE)

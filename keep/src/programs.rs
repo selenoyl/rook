@@ -23,5 +23,10 @@ pub const GABRIEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gabriel.elf
 /// raphael: the healer, who picks the version each updatable program runs.
 pub const RAPHAEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raphael.elf"));
 
-/// shell: the interactive console.
-pub const SHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shell.elf"));
+/// shell: the interactive console, as the Round Table sealed it. Gabriel
+/// offers it to allies.
+pub const SHELL_PACKAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shell.package"));
+
+/// The image in that package, which the Keep runs.
+pub const SHELL: &[u8] = SHELL_PACKAGE.split_at(SHELL_SEAL).1;
+const SHELL_SEAL: usize = include!(concat!(env!("OUT_DIR"), "/shell.seal"));

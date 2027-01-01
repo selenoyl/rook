@@ -4,13 +4,14 @@
 //! includes them with `include_bytes!`. The Makefile builds them first
 //! and points `ROOK_USER_DIR` at them; this script copies each into
 //! `OUT_DIR` so the Keep's source can include it by a fixed name.
+//!
+//! The shell comes in a package, sealed like an update, so that Gabriel can
+//! offer it to other machines. This script finds where the image starts.
 
 use std::path::{Path, PathBuf};
 
 /// The user programs the Keep embeds.
-const PROGRAMS: [&str; 7] = [
-    "michael", "check", "vault", "gabriel", "raphael", "ward", "shell",
-];
+const PROGRAMS: [&str; 6] = ["michael", "check", "vault", "gabriel", "raphael", "ward"];
 
 fn main() {
     let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") else {
@@ -25,14 +26,30 @@ fn main() {
     let user_dir = user_dir(&manifest);
     println!("cargo:rerun-if-env-changed=ROOK_USER_DIR");
     for name in PROGRAMS {
-        let from = user_dir.join(name);
-        if !from.is_file() {
-            panic!("{from:?} is missing; build the user programs first (run `make`)");
-        }
-        std::fs::copy(&from, out.join(format!("{name}.elf")))
-            .unwrap_or_else(|e| panic!("copying {from:?}: {e}"));
-        println!("cargo:rerun-if-changed={}", from.display());
+        write(
+            &out.join(format!("{name}.elf")),
+            &read(&user_dir.join(name)),
+        );
     }
+
+    let image = read(&user_dir.join("shell"));
+    let package = read(&user_dir.join("shell.package"));
+    let Some(seal) = package.strip_suffix(&image[..]) else {
+        panic!("the shell's package holds another shell; run `make`");
+    };
+    write(&out.join("shell.package"), &package);
+    write(&out.join("shell.seal"), seal.len().to_string().as_bytes());
+}
+
+fn read(path: &Path) -> Vec<u8> {
+    println!("cargo:rerun-if-changed={}", path.display());
+    std::fs::read(path).unwrap_or_else(|e| {
+        panic!("{path:?}: {e}; build the user programs first (run `make`)");
+    })
+}
+
+fn write(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap_or_else(|e| panic!("{path:?}: {e}"));
 }
 
 /// Where the built user programs are: `ROOK_USER_DIR` if set, else the

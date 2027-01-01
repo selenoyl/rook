@@ -11,6 +11,7 @@
 #[allow(unsafe_code)]
 pub mod sys;
 
+pub mod allies;
 pub mod angels;
 pub mod ata;
 pub mod console;

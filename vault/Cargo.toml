@@ -9,8 +9,13 @@ publish = false
 test = true
 bench = false
 
+[features]
+# A pretend disk, for the tests of the crates that keep files in the Vault.
+testing = []
+
 [dependencies]
 abi = { path = "../abi" }
+gatehouse = { path = "../gatehouse" }
 
 [lints]
 workspace = true

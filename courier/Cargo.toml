@@ -11,6 +11,7 @@ bench = false
 
 [dependencies]
 crypto = { path = "../crypto" }
+gatehouse = { path = "../gatehouse" }
 
 [lints]
 workspace = true

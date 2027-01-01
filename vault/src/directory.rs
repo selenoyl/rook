@@ -1,8 +1,8 @@
 //! The directory: where every file is, and how that changes.
 
-use crate::bytes::{Reader, Writer};
 use crate::names::{Area, Name};
 use crate::{BLOCK, BlockDevice, Error};
+use gatehouse::{Reader, Writer};
 
 /// The most files a Vault holds.
 pub const MAX_FILES: usize = 256;

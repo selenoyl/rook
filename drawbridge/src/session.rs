@@ -1,5 +1,5 @@
-//! The data channel: once the handshake agrees keys, a `Session` seals and
-//! opens messages with ChaCha20-Poly1305.
+//! The data channel: once a handshake has agreed on keys, a `Session` seals
+//! and opens messages with ChaCha20-Poly1305.
 //!
 //! Each direction has its own key and its own 64-bit counter. The counter
 //! is the message's nonce, so every message uses a fresh nonce, and the
@@ -9,7 +9,7 @@
 //! down rather than wrap a nonce.
 
 use crate::Error;
-use crypto::{aead_open, aead_seal};
+use crypto::{aead_open, aead_seal, derive_key_sha512};
 
 /// An established Drawbridge session. `seal` encrypts an outgoing message
 /// in place and returns its tag; `open` checks an incoming message's tag
@@ -66,10 +66,11 @@ impl Session {
         Ok(())
     }
 
-    /// How many messages this session has sealed and opened — exposed so a
-    /// caller can notice a dropped message (the counters would disagree
-    /// with its own tally) and tear the session down.
-    pub fn counters(&self) -> (u64, u64) {
-        (self.send_counter, self.recv_counter)
+    /// The keys for Courier to send and to receive with. They are derived
+    /// from the session's, and not the same: both number their packets from
+    /// 0, and a key must never see the same number twice.
+    pub fn courier_keys(&self) -> ([u8; 32], [u8; 32]) {
+        let derived = |key| derive_key_sha512(b"", key, b"rook courier v1");
+        (derived(&self.send_key), derived(&self.recv_key))
     }
 }

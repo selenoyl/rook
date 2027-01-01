@@ -1,0 +1,26 @@
+[package]
+name = "tidings"
+description = "Tidings: what one Rook says to another, and to whom it says nothing"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+test = true
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+courier = { path = "../courier" }
+crypto = { path = "../crypto" }
+drawbridge = { path = "../drawbridge" }
+gatehouse = { path = "../gatehouse" }
+net = { path = "../net" }
+seal = { path = "../seal" }
+vault = { path = "../vault" }
+
+[dev-dependencies]
+vault = { path = "../vault", features = ["testing"] }
+
+[lints]
+workspace = true

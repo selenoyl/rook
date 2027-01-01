@@ -11,6 +11,8 @@
 //!   handle 1  a Console Writ, for the screen
 //!   handle 2  ask Michael
 //!   handle 3  ask the Vault
+//!   handle 4  ask Raphael
+//!   handle 5  ask Gabriel
 
 #![no_std]
 #![no_main]
@@ -40,6 +42,7 @@ macro_rules! say {
 }
 
 // These use the macro above.
+mod allies;
 mod files;
 mod line;
 
@@ -86,7 +89,7 @@ fn greet(arg: u64) {
     }
 }
 
-const COMMANDS: [(&str, &str); 17] = [
+const COMMANDS: [(&str, &str); 21] = [
     ("help", "this list"),
     ("about", "what Rook is"),
     ("angels", "who stands watch"),
@@ -96,6 +99,10 @@ const COMMANDS: [(&str, &str); 17] = [
     ("remove NAME", "delete a file"),
     ("disk", "what the disk holds"),
     ("format", "make a blank disk a Vault"),
+    ("allies", "list the Rooks this one trusts"),
+    ("castle NAME", "make another Rook on the network an ally"),
+    ("forget NAME", "forget an ally"),
+    ("update", "get a newer release from an ally"),
     (
         "crypto",
         "check the cryptography against its official vectors",
@@ -124,6 +131,10 @@ fn run(line: &str, keyboard: &mut Keyboard) {
         "remove" | "rm" => files::remove(rest),
         "disk" => files::disk(),
         "format" => files::format(),
+        "allies" => allies::list(),
+        "castle" => allies::castle(keyboard, rest),
+        "forget" => allies::forget(rest),
+        "update" => allies::update(),
         "crypto" => {
             SCREEN.colored(DARK_GRAY, "checking...\n");
             verdict(
@@ -195,8 +206,8 @@ fn about() {
         "Rook is an operating system written from scratch in Rust, security first.\n\
          The Keep, its kernel, stays small; drivers, storage and this shell are\n\
          ordinary programs that can do only what the Keep gave them a Writ for.\n\
-         This shell holds four: the keyboard, the screen, and word with Michael\n\
-         and the Vault."
+         This shell holds six: the keyboard, the screen, and word with the Vault,\n\
+         Michael, Raphael and Gabriel."
     );
     SCREEN.colored(
         DARK_GRAY,

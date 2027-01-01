@@ -1,51 +1,36 @@
-//! Drawbridge: Rook's authenticated, encrypted session between two tasks.
+//! Drawbridge: how two Rooks prove who they are and agree on keys.
 //!
-//! Two parties that each hold a long-term hybrid identity — an Ed25519 key
-//! and an ML-DSA-87 key — run a short handshake and come away with a
-//! [`Session`] that seals and opens messages with ChaCha20-Poly1305. The
-//! handshake is a SIGMA-style exchange:
+//! **First contact** is a handshake in three messages (see [`handshake`]).
+//! Each side brings a fresh X25519 key and they share an ML-KEM-1024 secret,
+//! so what is recorded today stays secret when an identity key is stolen
+//! tomorrow, or a quantum computer is built. Each signs the exchange with
+//! both halves of its long-term identity, Ed25519 and ML-DSA-87, and both
+//! have to check. Identities and signatures travel encrypted.
 //!
-//! 1. Each side sends a fresh ephemeral X25519 public key and an ephemeral
-//!    ML-KEM-1024 key, so the agreed key is forward-secret (recording the
-//!    traffic and later stealing an identity key does not reveal it) and
-//!    safe against a future quantum computer.
-//! 2. Each side signs the transcript with *both* halves of its identity —
-//!    Ed25519 and ML-DSA-87 — proving who it is and binding the signatures
-//!    to this exact exchange. A verifier requires both to check, so the
-//!    node stays authentic even if elliptic curves fall. The signatures and
-//!    identities travel encrypted under the agreed key, so an eavesdropper
-//!    learns neither, and a correct tag also confirms the peer really
-//!    computed the same key.
+//! **Castling** is that same handshake between two machines whose people are
+//! present. Both screens show six digits, and if they are the same, nobody
+//! sits in the middle.
 //!
-//! The result: mutual authentication, forward secrecy, and confidentiality,
-//! the properties the design doc asks of Drawbridge. The data channel
-//! numbers every message with a per-direction counter, so a replayed or
-//! reordered message is refused; this assumes the transport delivers in
-//! order (the Keep's message passing does, and Courier will).
+//! **Resuming** (see [`resume`]) is for two machines that have met. Both saved
+//! a key then, and two tiny messages are enough to prove that and agree on new
+//! ones. A machine doesn't answer anyone who can't.
 //!
-//! Caveats, stated plainly: the ephemeral and identity secret keys are
-//! supplied by the caller, who is responsible for real randomness — this
-//! crate has no entropy source of its own. And like everything under
-//! `crypto`, none of this has been audited, so it protects nothing real
-//! yet. The shape is sound; the assurance is not here.
+//! Either way the two come away with a [`Session`]. It numbers every message,
+//! so one that is repeated or out of order is refused. Over a link where that
+//! happens all the time, its keys go to Courier instead.
+//!
+//! The caller supplies the randomness: this crate has no source of its own.
+//! Like everything under `crypto`, it has not been audited, so it protects
+//! nothing real yet.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-mod castling;
-mod handshake;
-mod resume;
+pub mod handshake;
+pub mod resume;
 mod session;
 
-pub use castling::{
-    CASTLE_MSG1_LEN, CASTLE_MSG2_LEN, CastleDone, CastleInitiator, CastleResponderDone, Sas,
-    castle_respond, castle_start,
-};
-pub use handshake::{Initiator, InitiatorDone, Responder, ResponderDone};
-pub use resume::{
-    RESUME_MSG1_LEN, RESUME_MSG2_LEN, ResumeInitiator, ResumeInitiatorDone, ResumeResponderDone,
-    resume as resume_responder,
-};
+pub use handshake::{Done, Initiator, Responder};
 pub use session::Session;
 
 use crypto::{
@@ -69,17 +54,17 @@ const PAYLOAD: usize = ID_LEN + SIG_LEN; // 7315
 const SEALED: usize = PAYLOAD + 16;
 
 /// Bytes on the wire for the three handshake messages.
-/// msg1 = e_i ‖ ML-KEM ek
-pub const MSG1_LEN: usize = X_PUB + MLKEM_EK_LEN;
+/// msg1 = e_i ‖ ML-KEM ek ‖ commitment
+pub const MSG1_LEN: usize = X_PUB + MLKEM_EK_LEN + 32;
 /// msg2 = e_r ‖ ML-KEM ciphertext ‖ seal(id_r ‖ sig_r)
 pub const MSG2_LEN: usize = X_PUB + MLKEM_CT_LEN + SEALED;
-/// msg3 = seal(id_i ‖ sig_i)
-pub const MSG3_LEN: usize = SEALED;
+/// msg3 = seal(opening ‖ id_i ‖ sig_i)
+pub const MSG3_LEN: usize = 32 + SEALED;
 
-/// Domain-separation label mixed into the transcript hash. v3 is the
-/// hybrid X25519 + ML-KEM-1024 exchange with a hybrid Ed25519 + ML-DSA-87
-/// identity.
-const PROTO: &[u8] = b"rook-drawbridge-v3-hybrid";
+/// Domain-separation label mixed into the transcript hash. v4 is the hybrid
+/// X25519 + ML-KEM-1024 exchange with a hybrid Ed25519 + ML-DSA-87 identity,
+/// and a code to compare that the initiator commits to.
+const PROTO: &[u8] = b"rook-drawbridge-v4-hybrid";
 /// Role labels prefixed to the signed transcript, so a responder's
 /// signature can never be replayed as an initiator's, or the reverse.
 const ROLE_RESPONDER: &[u8] = b"drawbridge responder";
@@ -96,6 +81,8 @@ pub enum Error {
     BadTag,
     /// An identity's signature over the transcript did not verify.
     BadSignature,
+    /// The initiator's opening is not the one it committed to.
+    BrokenCommitment,
     /// The peer authenticated, but as an identity the caller pinned
     /// against.
     IdentityRejected,
@@ -167,79 +154,124 @@ pub fn hybrid_verify(id: &[u8; ID_LEN], msg: &[u8], sig: &[u8; SIG_LEN]) -> bool
     crypto::verify(&ed_public, msg, &ed_sig) && mldsa_verify(msg, &sig[ED_SIG..], &mldsa_public)
 }
 
-/// The four keys the handshake derives from the shared secret and the
-/// transcript: two to encrypt the handshake messages, two for the data
-/// channel (one per direction).
+/// The keys the handshake derives from the shared secrets and the transcript:
+/// two to encrypt the handshake's own messages, two for the session (one per
+/// direction), and the root of what both sides save.
 pub(crate) struct Keys {
     pub hs_r: [u8; 32],
     pub hs_i: [u8; 32],
     pub r2i: [u8; 32],
     pub i2r: [u8; 32],
-    /// The root both sides save to run fast resumption handshakes later.
-    pub resume: [u8; 32],
+    pub root: [u8; 32],
 }
 
-/// SHA-512 over the protocol label and every public value of the
-/// handshake — the two X25519 ephemerals, the ML-KEM encapsulation key and
-/// its ciphertext. Both sides sign it and mix it into the key schedule, so
-/// a tampered handshake gives a different transcript and fails.
+/// SHA-512 over the protocol label and every public value of the handshake.
+/// Both sides sign it and mix it into the key schedule, so a tampered
+/// handshake gives a different transcript and fails.
 pub(crate) fn transcript(
-    e_i: &[u8; 32],
-    ek: &[u8; MLKEM_EK_LEN],
+    msg1: &[u8; MSG1_LEN],
     e_r: &[u8; 32],
     ct: &[u8; MLKEM_CT_LEN],
 ) -> [u8; 64] {
     let mut h = Sha512::new();
     h.update(PROTO);
-    h.update(e_i);
-    h.update(ek);
+    h.update(msg1);
     h.update(e_r);
     h.update(ct);
     h.finalize()
 }
 
-/// HKDF-SHA-512 the two shared secrets and the transcript into the four
-/// session keys. The input keying material is the X25519 secret followed
-/// by the ML-KEM secret, so breaking the session needs breaking *both* a
-/// classical and a post-quantum problem; the transcript is the salt, so
-/// every key is bound to the exact handshake.
+/// HKDF-SHA-512 the two shared secrets and the transcript into the session's
+/// keys. The input keying material is the X25519 secret followed by the
+/// ML-KEM secret, so breaking the session needs breaking *both* a classical
+/// and a post-quantum problem; the transcript is the salt, so every key is
+/// bound to the exact handshake.
 pub(crate) fn derive(dh: &[u8; 32], pq: &[u8; 32], th: &[u8; 64]) -> Keys {
     let mut ikm = [0u8; 64];
     ikm[..32].copy_from_slice(dh);
     ikm[32..].copy_from_slice(pq);
     let prk = extract_sha512(th, &ikm);
-    let mut okm = [0u8; 160];
-    expand_sha512(&prk, b"drawbridge keys v3", &mut okm);
-    let mut keys = Keys {
-        hs_r: [0; 32],
-        hs_i: [0; 32],
-        r2i: [0; 32],
-        i2r: [0; 32],
-        resume: [0; 32],
+    let key = |info: &[u8]| {
+        let mut key = [0u8; 32];
+        expand_sha512(&prk, info, &mut key);
+        key
     };
-    keys.hs_r.copy_from_slice(&okm[0..32]);
-    keys.hs_i.copy_from_slice(&okm[32..64]);
-    keys.r2i.copy_from_slice(&okm[64..96]);
-    keys.i2r.copy_from_slice(&okm[96..128]);
-    keys.resume.copy_from_slice(&okm[128..160]);
-    keys
+    Keys {
+        hs_r: key(b"drawbridge v4 handshake, responder"),
+        hs_i: key(b"drawbridge v4 handshake, initiator"),
+        r2i: key(b"drawbridge v4 session, from the responder"),
+        i2r: key(b"drawbridge v4 session, from the initiator"),
+        root: key(b"drawbridge v4 saved keys"),
+    }
 }
 
-/// The key two paired machines save after a full handshake, to run fast
-/// resumption later. It is the handshake's resume root bound to *both*
-/// identities, in initiator-then-responder order (both sides know which is
-/// which), so a saved key can never be mistaken for one shared with a
-/// different peer.
+/// What the initiator commits to in msg1, without giving it away.
+pub(crate) fn commit(opening: &[u8; 32]) -> [u8; 32] {
+    const LABEL: &[u8; 24] = b"rook castling commitment";
+    let mut input = [0u8; 24 + 32];
+    input[..24].copy_from_slice(LABEL);
+    input[24..].copy_from_slice(opening);
+    let mut out = [0u8; 32];
+    shake256(&input, &mut out);
+    out
+}
+
+/// Six digits for two people to compare while their machines castle. If they
+/// are the same on both screens, nobody sits between the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Code(pub u32);
+
+impl core::fmt::Display for Code {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "{:03} {:03}", self.0 / 1000, self.0 % 1000)
+    }
+}
+
+pub(crate) fn code(th: &[u8; 64], opening: &[u8; 32]) -> Code {
+    let prk = extract_sha512(th, opening);
+    let mut out = [0u8; 8];
+    expand_sha512(&prk, b"rook castling code", &mut out);
+    Code((u64::from_le_bytes(out) % 1_000_000) as u32)
+}
+
+/// A secret that two machines share from an earlier handshake.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SavedKey(pub [u8; 32]);
 
-pub(crate) fn resume_root(resume: &[u8; 32], id_i: &[u8; ID_LEN], id_r: &[u8; ID_LEN]) -> SavedKey {
-    let prk = extract_sha512(resume, id_i);
-    let mut info = [0u8; ID_LEN];
-    info.copy_from_slice(id_r);
-    let mut out = [0u8; 32];
-    expand_sha512(&prk, &info, &mut out);
-    SavedKey(out)
+/// What a machine saves for another after first contact. Each makes its calls
+/// with a key of its own. So two calls that cross on the way have nothing to
+/// do with each other, and can't leave the two machines out of step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SavedKeys {
+    /// For the calls this machine makes.
+    pub ours: SavedKey,
+    /// For the calls the other one makes.
+    pub theirs: SavedKey,
+}
+
+/// Derive both, bound to the two identities, so that a saved key can't be
+/// mistaken for one that is shared with somebody else.
+pub(crate) fn saved_keys(
+    root: &[u8; 32],
+    id_i: &[u8; ID_LEN],
+    id_r: &[u8; ID_LEN],
+    initiator: bool,
+) -> SavedKeys {
+    let prk = extract_sha512(root, id_i);
+    let key = |caller: u8| {
+        let mut info = [caller; ID_LEN + 1];
+        info[..ID_LEN].copy_from_slice(id_r);
+        let mut key = [0u8; 32];
+        expand_sha512(&prk, &info, &mut key);
+        SavedKey(key)
+    };
+    let (by_initiator, by_responder) = (key(1), key(2));
+    let (ours, theirs) = if initiator {
+        (by_initiator, by_responder)
+    } else {
+        (by_responder, by_initiator)
+    };
+    SavedKeys { ours, theirs }
 }
 
 /// Build `role || transcript` into a fixed buffer for signing or
@@ -279,72 +311,51 @@ const LABEL_MLKEM_Z: u8 = 3;
 const LABEL_MLKEM_M: u8 = 4;
 /// Expands an identity's 32-byte secret into the seed for its ML-DSA key.
 const LABEL_MLDSA_ID: u8 = 5;
+const LABEL_OPENING: u8 = 6;
 
-/// Run a full handshake between two fixed identities, exchange a message
-/// each way, and confirm tampering is caught. Returns true only if every
-/// step behaves. This is the check the `check` program runs in ring 3.
+/// Run a handshake between two fixed identities, resume from what it saved,
+/// exchange a message each way, and confirm that tampering is caught. Returns
+/// true only if every step behaves. This is the check the `check` program
+/// runs in ring 3.
 pub fn self_test() -> bool {
+    meet_and_resume().is_ok_and(|ok| ok)
+}
+
+fn meet_and_resume() -> Result<bool, Error> {
+    // Real machines draw all of these at random.
     let id_i = Identity::from_secret(&[0x11; 32]);
     let id_r = Identity::from_secret(&[0x22; 32]);
-
-    // The initiator pins the responder's identity; both ephemerals here
-    // are fixed test values (a real caller supplies fresh randomness).
-    let (initiator, msg1) = Initiator::start(&id_i, &[0x33; 32], Some(id_r.public()));
-    let (responder, msg2) = match Responder::respond(&id_r, &[0x44; 32], &msg1) {
-        Ok(pair) => pair,
-        Err(_) => return false,
-    };
-    let InitiatorDone {
-        msg3,
-        session: mut sess_i,
-        peer_identity: seen_r,
-        ..
-    } = match initiator.finish(&msg2) {
-        Ok(done) => done,
-        Err(_) => return false,
-    };
-    let ResponderDone {
-        session: mut sess_r,
-        peer_identity: seen_i,
-        ..
-    } = match responder.finish(&msg3) {
-        Ok(done) => done,
-        Err(_) => return false,
-    };
-
-    // Each side must have learned the other's true identity.
-    if seen_r != id_r.public() || seen_i != id_i.public() {
-        return false;
+    let initiator = Initiator::start(&[0x33; 32], Some(id_r.public()));
+    let (responder, msg2) = Responder::respond(&id_r, &[0x44; 32], initiator.msg1())?;
+    let (i, msg3) = initiator.finish(&id_i, &msg2)?;
+    let r = responder.finish(&msg3)?;
+    if i.peer != id_r.public() || r.peer != id_i.public() || i.code != r.code {
+        return Ok(false);
     }
 
-    // Initiator -> responder.
-    let mut buf = *b"the drawbridge is down";
-    let tag = match sess_i.seal(&mut buf) {
-        Ok(tag) => tag,
-        Err(_) => return false,
-    };
-    if sess_r.open(&mut buf, &tag).is_err() || &buf != b"the drawbridge is down" {
-        return false;
+    let (caller, hello) = resume::Caller::start(&i.saved.ours, &[0x55; 32]);
+    let answered = resume::answer(&r.saved.theirs, &[0x66; 32], &hello)?;
+    let mut caller = caller.finish(&answered.reply)?;
+    let mut callee = answered.resumed;
+    if caller.next != callee.next {
+        return Ok(false);
     }
 
-    // Responder -> initiator.
-    let mut reply = *b"enter, friend";
-    let tag = match sess_r.seal(&mut reply) {
-        Ok(tag) => tag,
-        Err(_) => return false,
-    };
-    if sess_i.open(&mut reply, &tag).is_err() || &reply != b"enter, friend" {
-        return false;
+    let mut there = *b"the drawbridge is down";
+    let tag = caller.session.seal(&mut there)?;
+    callee.session.open(&mut there, &tag)?;
+    let mut back = *b"enter, friend";
+    let tag = callee.session.seal(&mut back)?;
+    caller.session.open(&mut back, &tag)?;
+    if &there != b"the drawbridge is down" || &back != b"enter, friend" {
+        return Ok(false);
     }
 
-    // A flipped ciphertext byte must be refused, not decrypted.
-    let mut buf = *b"tamper";
-    let mut tag = match sess_i.seal(&mut buf) {
-        Ok(tag) => tag,
-        Err(_) => return false,
-    };
+    // A single changed bit must be refused, not decrypted.
+    let mut tampered = *b"tamper";
+    let mut tag = caller.session.seal(&mut tampered)?;
     tag[0] ^= 1;
-    sess_r.open(&mut buf, &tag).is_err()
+    Ok(callee.session.open(&mut tampered, &tag).is_err())
 }
 
 #[cfg(test)]

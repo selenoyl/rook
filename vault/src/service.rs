@@ -5,9 +5,9 @@
 //! [`Error`], and then what was asked for. Whoever asks is known by the badge
 //! the Keep put on their Writ, and [`may`] says what each is allowed.
 
-use crate::bytes::{Reader, Writer};
 use crate::{Area, BlockDevice, Error, File, MAX_NAME, Name, Vault};
 use abi::badge;
+use gatehouse::{Reader, Writer};
 
 /// The longest question and the longest answer.
 pub const MAX_MESSAGE: usize = abi::MAX_MESSAGE as usize;

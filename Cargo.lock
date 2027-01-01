@@ -11,6 +11,7 @@ name = "courier"
 version = "0.9.0"
 dependencies = [
  "crypto",
+ "gatehouse",
 ]
 
 [[package]]
@@ -25,6 +26,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gatehouse"
+version = "0.9.0"
+
+[[package]]
 name = "keep"
 version = "0.9.0"
 dependencies = [
@@ -35,6 +40,9 @@ dependencies = [
 [[package]]
 name = "net"
 version = "0.9.0"
+dependencies = [
+ "gatehouse",
+]
 
 [[package]]
 name = "remedy"
@@ -42,6 +50,7 @@ version = "0.9.0"
 dependencies = [
  "abi",
  "seal",
+ "tidings",
  "vault",
 ]
 
@@ -62,16 +71,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "user"
+name = "tidings"
 version = "0.9.0"
 dependencies = [
  "abi",
  "courier",
  "crypto",
  "drawbridge",
+ "gatehouse",
  "net",
+ "seal",
+ "vault",
+]
+
+[[package]]
+name = "user"
+version = "0.9.0"
+dependencies = [
+ "abi",
+ "crypto",
+ "drawbridge",
  "remedy",
  "seal",
+ "tidings",
  "vault",
 ]
 
@@ -80,4 +102,5 @@ name = "vault"
 version = "0.9.0"
 dependencies = [
  "abi",
+ "gatehouse",
 ]

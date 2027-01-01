@@ -7,12 +7,11 @@ publish = false
 
 [dependencies]
 abi = { path = "../abi" }
-courier = { path = "../courier" }
 crypto = { path = "../crypto" }
 drawbridge = { path = "../drawbridge" }
-net = { path = "../net" }
 remedy = { path = "../remedy" }
 seal = { path = "../seal" }
+tidings = { path = "../tidings" }
 vault = { path = "../vault" }
 
 [lib]

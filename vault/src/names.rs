@@ -26,7 +26,7 @@ impl Name {
     }
 
     /// Read a name padded with zeros, as the disk holds it.
-    pub(crate) fn from_padded(bytes: &[u8; MAX_NAME]) -> Option<Name> {
+    pub fn from_padded(bytes: &[u8; MAX_NAME]) -> Option<Name> {
         let length = bytes.iter().position(|&b| b == 0).unwrap_or(MAX_NAME);
         let (name, padding) = bytes.split_at_checked(length)?;
         if padding.iter().any(|&b| b != 0) {
@@ -35,7 +35,7 @@ impl Name {
         Name::new(name).ok()
     }
 
-    pub(crate) fn padded(&self) -> &[u8; MAX_NAME] {
+    pub fn padded(&self) -> &[u8; MAX_NAME] {
         &self.bytes
     }
 

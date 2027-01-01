@@ -24,7 +24,7 @@
 //! the directory is used at all. A disk that holds something else is never
 //! written to, not even to format it: that takes a blank one.
 
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, feature = "testing")), no_std)]
 #![forbid(unsafe_code)]
 // It reads what a disk and other programs send it, and must not panic.
 #![cfg_attr(
@@ -32,11 +32,12 @@
     deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)
 )]
 
-mod bytes;
 pub mod client;
 mod directory;
 mod names;
 pub mod service;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use directory::{File, MAX_FILES, MIN_BLOCKS, Vault};
 pub use names::{Area, MAX_NAME, Name};
