@@ -9,6 +9,7 @@
 //! The Keep seeds its capability table at boot:
 //!   handle 0  an I/O Writ for the PS/2 keyboard ports
 //!   handle 1  a Console Writ, for the screen
+//!   handle 2  ask Michael
 
 #![no_std]
 #![no_main]
@@ -16,24 +17,28 @@
 
 use core::fmt::Write;
 use seal::{Approval, Kind, Manifest, RoundTable, SeatKeys, image_hash, verify_image};
+use user::TICKS_PER_SECOND;
+use user::abi::arg;
 use user::abi::console::{DARK_GRAY, GOLD, GOLD_DARK, LIGHT_GRAY, LIGHT_GREEN, LIGHT_RED, WHITE};
+use user::angels::{self, MAX_LIST, State};
 use user::console::Console;
 use user::ps2::{Key, Keyboard};
 
 const KEYBOARD: u64 = 0;
 const SCREEN: Console = Console::new(1);
-
-const TICKS_PER_SECOND: u64 = 100;
+const MICHAEL: u64 = 2;
 
 /// Print a line to the screen.
 macro_rules! say {
-    ($($arg:tt)*) => { let _ = writeln!({ SCREEN }, $($arg)*); };
+    ($($arg:tt)*) => {{
+        let _ = writeln!({ SCREEN }, $($arg)*);
+    }};
 }
 
 user::program!(main);
 
-/// `falls` is how many times Michael has had to bring the shell back.
-fn main(falls: u64) -> ! {
+fn main(arg: u64) -> ! {
+    let falls = arg::falls(arg);
     if falls > 0 {
         SCREEN.colored(LIGHT_GREEN, "Michael brought the shell back.");
         SCREEN.color(DARK_GRAY);
@@ -145,9 +150,10 @@ fn read_line(keyboard: &mut Keyboard, history: &History) -> Line {
     }
 }
 
-const COMMANDS: [(&str, &str); 10] = [
+const COMMANDS: [(&str, &str); 11] = [
     ("help", "this list"),
     ("about", "what Rook is"),
+    ("angels", "who stands watch"),
     (
         "crypto",
         "check the cryptography against its official vectors",
@@ -168,6 +174,7 @@ fn run(line: &str) {
         "" => {}
         "help" => help(),
         "about" => about(),
+        "angels" => angel_list(),
         "crypto" => {
             SCREEN.colored(DARK_GRAY, "checking...\n");
             verdict(
@@ -228,12 +235,38 @@ fn about() {
         "Rook is an operating system written from scratch in Rust, security first.\n\
          The Keep, its kernel, stays small; drivers, storage and this shell are\n\
          ordinary programs that can do only what the Keep gave them a Writ for.\n\
-         This shell holds two: the keyboard and the screen."
+         This shell holds three: the keyboard, the screen, and word with Michael."
     );
     SCREEN.colored(
         DARK_GRAY,
         "Experimental, and not audited. Designed by Ryan Raikes.\n",
     );
+}
+
+/// Ask Michael who stands watch.
+fn angel_list() {
+    let mut room = [0; MAX_LIST];
+    let Ok(list) = angels::ask_for_list(MICHAEL, &mut room) else {
+        SCREEN.colored(LIGHT_RED, "Michael doesn't answer.\n");
+        return;
+    };
+    for angel in angels::angels(list) {
+        SCREEN.color(GOLD_DARK);
+        let _ = write!({ SCREEN }, "  {:<12}", angel.name());
+        SCREEN.color(LIGHT_GRAY);
+        let _ = write!({ SCREEN }, "{:<12}", angel.role());
+        match angel.state {
+            State::Standing => SCREEN.colored(LIGHT_GREEN, "standing"),
+            State::Done => SCREEN.colored(DARK_GRAY, "done"),
+            State::Fallen => SCREEN.colored(LIGHT_RED, "fallen"),
+        }
+        SCREEN.color(DARK_GRAY);
+        match angel.falls {
+            0 => say!(""),
+            1 => say!(", after 1 fall"),
+            n => say!(", after {n} falls"),
+        }
+    }
 }
 
 /// Have one seat of a throwaway Round Table sign a manifest, and verify the

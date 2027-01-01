@@ -16,72 +16,29 @@ macro_rules! program {
     };
 }
 
-/// Call the Keep.
-pub fn call(number: u64, args: [u64; 4]) -> u64 {
-    let result;
+/// Call the Keep. Returns the result, and the second value that `LISTEN`
+/// gives back.
+pub fn call(number: u64, args: [u64; 6]) -> (u64, u64) {
+    let (result, second);
     // SAFETY: `int 0x80` enters the Keep, which reads the call from these
-    // registers, puts the result in rax and comes back here with every
-    // other register as it was. It runs on the Keep's own stack, so this
-    // stack is untouched. Not `nomem`: the Keep reads memory the call
-    // names.
+    // registers, puts the result in rax (and, for LISTEN, the badge in rdx)
+    // and comes back here with every other register as it was. It runs on
+    // the Keep's own stack, so this stack is untouched. Not `nomem`: the
+    // Keep reads and writes the memory the call names.
     unsafe {
         asm!(
             "int 0x80",
             inlateout("rax") number => result,
             in("rdi") args[0],
             in("rsi") args[1],
-            in("rdx") args[2],
+            inlateout("rdx") args[2] => second,
             in("r10") args[3],
+            in("r8") args[4],
+            in("r9") args[5],
             options(nostack),
         );
     }
-    result
-}
-
-/// Send a message: the endpoint handle in rdi, the four words in rsi,
-/// rdx, r10 and r8. Returns the Keep's result in rax.
-pub fn send(handle: u64, words: [u64; 4]) -> u64 {
-    let result;
-    // SAFETY: `int 0x80` enters the Keep, which reads the handle and the
-    // four message words from these registers, returns its result in rax
-    // and leaves the rest. It runs on the Keep's own stack. Not `nomem`:
-    // the Keep may block this task and run others before returning.
-    unsafe {
-        asm!(
-            "int 0x80",
-            inlateout("rax") abi::call::SEND => result,
-            in("rdi") handle,
-            in("rsi") words[0],
-            in("rdx") words[1],
-            in("r10") words[2],
-            in("r8") words[3],
-            options(nostack),
-        );
-    }
-    result
-}
-
-/// Receive a message: the endpoint handle in rdi. Returns the sender's
-/// badge (in rax) and the four words (in rsi, rdx, r10, r8).
-pub fn recv(handle: u64) -> (u64, [u64; 4]) {
-    let (badge, w0, w1, w2, w3);
-    // SAFETY: `int 0x80` enters the Keep, which returns the sender's
-    // badge in rax and the four words in rsi, rdx, r10 and r8, leaving
-    // the rest. It runs on the Keep's own stack. Not `nomem`: the Keep
-    // may block this task and run others before returning.
-    unsafe {
-        asm!(
-            "int 0x80",
-            inlateout("rax") abi::call::RECV => badge,
-            in("rdi") handle,
-            out("rsi") w0,
-            out("rdx") w1,
-            out("r10") w2,
-            out("r8") w3,
-            options(nostack),
-        );
-    }
-    (badge, [w0, w1, w2, w3])
+    (result, second)
 }
 
 /// The privilege level this code runs at: 3 for user mode.

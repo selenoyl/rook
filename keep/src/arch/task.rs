@@ -140,35 +140,17 @@ impl Context {
         self.frame as *mut TrapFrame
     }
 
-    /// The four message words a sending task left in its registers
-    /// (rsi, rdx, r10, r8).
-    pub(crate) fn message(&self) -> [u64; 4] {
-        let f = self.frame as *const TrapFrame;
-        // SAFETY: `frame` points at a saved frame on a task's kernel
-        // stack, which lives as long as the task; these reads take the
-        // message words the task passed to a send.
-        unsafe { [(*f).rsi, (*f).rdx, (*f).r10, (*f).r8] }
-    }
-
     /// Set the value a task gets back from its call (rax).
     pub(crate) fn set_result(&self, value: u64) {
-        // SAFETY: as for `message`; sets rax of the saved frame.
+        // SAFETY: `frame` points at a saved frame on a task's kernel
+        // stack, which lives as long as the task.
         unsafe { (*(self.frame as *mut TrapFrame)).rax = value };
     }
 
-    /// Deliver a received message to a task: the sender's `badge` in rax
-    /// and the four words in rsi, rdx, r10, r8.
-    pub(crate) fn deliver(&self, badge: u64, words: [u64; 4]) {
-        let f = self.frame as *mut TrapFrame;
-        // SAFETY: as for `message`; writes the registers the task's recv
-        // call returns in.
-        unsafe {
-            (*f).rax = badge;
-            (*f).rsi = words[0];
-            (*f).rdx = words[1];
-            (*f).r10 = words[2];
-            (*f).r8 = words[3];
-        }
+    /// Tell a listener who asked (rdx).
+    pub(crate) fn set_badge(&self, badge: u64) {
+        // SAFETY: as for `set_result`.
+        unsafe { (*(self.frame as *mut TrapFrame)).rdx = badge };
     }
 }
 
@@ -191,8 +173,8 @@ impl SyscallFrame {
         unsafe { (*self.frame).rax }
     }
 
-    /// The four arguments (rdi, rsi, rdx, r10).
-    pub fn args(&self) -> [u64; 4] {
+    /// The six arguments (rdi, rsi, rdx, r10, r8, r9).
+    pub fn args(&self) -> [u64; 6] {
         // SAFETY: as for `number`.
         unsafe {
             [
@@ -200,6 +182,8 @@ impl SyscallFrame {
                 (*self.frame).rsi,
                 (*self.frame).rdx,
                 (*self.frame).r10,
+                (*self.frame).r8,
+                (*self.frame).r9,
             ]
         }
     }

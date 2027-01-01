@@ -1,173 +1,153 @@
-//! Michael, the supervisor: the first task the Keep starts. In time he
-//! launches, watches, restarts and stops every other angel. For now he
-//! opens a Drawbridge session with the task he watches — authenticating it
-//! over the Keep's message passing and trading a sealed message — then
-//! keeps watch through a Task Writ until it finishes.
+//! Michael, the supervisor: he watches the other angels, starts one again
+//! when it falls, and tells whoever asks who stands watch.
+//!
+//! An angel that ends well is done, and he leaves it be. One that faults,
+//! panics or gives up is started afresh, with its memory as new, and told
+//! how often it has fallen. If it keeps falling he lets it rest longer each
+//! time, so that it can't take up the whole machine.
 //!
 //! The Keep seeds his capability table at boot:
-//!   handle 0  receive requests from the task he watches
-//!   handle 1  send replies to it
-//!   handle 2  watch it (a Task Writ)
+//!   handle 0   listen: whoever asks gets the angel list
+//!   handle 1…  a Restart Writ for each angel on the roster, in order, if
+//!              the Keep started it
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
-use drawbridge::{Identity, MSG1_LEN, MSG3_LEN, Responder, ResponderDone};
-use user::abi::{check, michael, status};
-use user::demo_identity::{CHECK_SECRET, ephemeral};
+use user::abi::status;
+use user::angels::{Angel, MAX_LIST, RECORD, ROSTER, State};
+use user::{Error, TICKS_PER_SECOND};
 
-const REQUEST: u64 = 0;
-const REPLY: u64 = 1;
-const WARD: u64 = 2;
+const ASKED: u64 = 0;
+const FIRST_ANGEL: u64 = 1;
 
-/// How long to wait between checks once the ward is running on its own.
-const ROUND: u64 = 50;
+/// How often he looks at everyone.
+const ROUND: u64 = TICKS_PER_SECOND / 4;
+/// An angel that stood this long is well again: the next time it falls, it
+/// counts as a first time.
+const WELL: u64 = 30 * TICKS_PER_SECOND;
+/// The longest he lets an angel rest.
+const LONGEST_REST: u64 = 30 * TICKS_PER_SECOND;
 
 user::program!(main);
 
-fn main(arg: u64) -> ! {
-    match arg {
-        michael::HEAL => heal_ward(),
-        michael::GUARD => guard_ward(),
-        _ => {}
-    }
+fn main(_: u64) -> ! {
     let _ = user::log("supervisor, standing watch");
-
-    // Open a secure channel with the ward: a Drawbridge handshake and a
-    // sealed exchange, carried over the two endpoints the Keep granted.
-    if serve_drawbridge().is_none() {
-        let _ = user::log("drawbridge: could not open a session with the ward");
-    }
-
-    // Keep watch until the ward finishes, then report how it ended.
+    let mut posts: [Post; ROSTER.len()] = core::array::from_fn(Post::new);
     loop {
-        match user::watch(WARD) {
-            Ok(s) if status::kind(s) == status::EXITED => {
-                user::logln!("the task I watch exited with {}", status::code(s));
-                break;
-            }
-            Ok(s) if status::kind(s) == status::FAULTED => {
-                let _ = user::log("the task I watch faulted; it has been ended");
-                break;
-            }
-            _ => {
-                let _ = user::sleep(ROUND);
-            }
+        for post in &mut posts {
+            post.look();
         }
-    }
-
-    loop {
-        let _ = user::sleep(ROUND * 20);
+        answer_until(&posts, user::now().saturating_add(ROUND));
     }
 }
 
-/// Heal mode: watch a ward through a Task Writ and, when it falls, restart
-/// it through a Restart Writ until it comes back. The Keep grants handle 0
-/// to watch the ward and handle 1 to restart it. Exits 0 once the ward has
-/// recovered — the supervisor healed a fallen angel.
-fn heal_ward() -> ! {
-    const WARD: u64 = 0;
-    const RESTART: u64 = 1;
-    let _ = user::log("supervisor, watching over an angel to heal it");
-    let mut restarts: u64 = 0;
-    loop {
-        match user::watch(WARD) {
-            Ok(s) if status::kind(s) == status::FAULTED => {
-                restarts = restarts.saturating_add(1);
-                user::logln!("an angel has fallen; restarting it (restart {restarts})");
-                // Bring it up a generation on, so it starts healed.
-                if user::restart(RESTART, check::RESTART | (restarts << 8)).is_err() {
-                    let _ = user::log("could not restart the angel");
-                    user::exit(1);
+/// An angel's post, and what he knows of who holds it.
+struct Post {
+    writ: u64,
+    name: &'static str,
+    role: &'static str,
+    /// What he saw last, or None if the Keep never started it.
+    state: Option<State>,
+    falls: u64,
+    /// When he last started it.
+    started: u64,
+    /// How long it rests after its next fall, if it falls soon.
+    rest: u64,
+    /// When its rest is over, while it has fallen.
+    rested: u64,
+}
+
+impl Post {
+    fn new(index: usize) -> Post {
+        let (name, role) = ROSTER[index];
+        Post {
+            writ: FIRST_ANGEL + index as u64,
+            name,
+            role,
+            state: None,
+            falls: 0,
+            started: 0,
+            rest: 0,
+            rested: 0,
+        }
+    }
+
+    /// See how the angel is doing, and start it again if it has fallen and
+    /// rested.
+    fn look(&mut self) {
+        let Ok(seen) = user::watch(self.writ) else {
+            return;
+        };
+        let now = user::now();
+        match (status::kind(seen), status::code(seen)) {
+            (status::ALIVE, _) => self.state = Some(State::Standing),
+            (status::EXITED, 0) => {
+                if self.state != Some(State::Done) {
+                    user::logln!("{} is done, and ended well", self.name);
                 }
+                self.state = Some(State::Done);
             }
-            Ok(s) if status::kind(s) == status::EXITED => {
-                user::logln!("the angel recovered and exited with {}", status::code(s));
-                let _ = user::log("michael: a fallen angel was restarted and stands again");
-                user::exit(0);
+            _ => self.raise(now),
+        }
+    }
+
+    /// Start a fallen angel again, once its rest is over.
+    fn raise(&mut self, now: u64) {
+        if self.state != Some(State::Fallen) {
+            self.state = Some(State::Fallen);
+            self.falls = self.falls.saturating_add(1);
+            if now.saturating_sub(self.started) >= WELL {
+                self.rest = 0;
             }
-            _ => {
-                let _ = user::sleep(ROUND);
-            }
+            self.rested = now.saturating_add(self.rest);
+            self.rest = (2 * self.rest).clamp(TICKS_PER_SECOND, LONGEST_REST);
+        }
+        if now < self.rested {
+            return;
+        }
+        user::logln!(
+            "{} has fallen; starting it again (fall {})",
+            self.name,
+            self.falls
+        );
+        if user::restart(self.writ, self.falls).is_ok() {
+            self.state = Some(State::Standing);
+            self.started = now;
+        } else {
+            user::logln!("the Keep would not start {}", self.name);
+            self.rested = now.saturating_add(self.rest);
         }
     }
 }
 
-/// Guard mode: watch a ward for good and restart it every time it falls,
-/// telling it how often that has happened. Handles as in heal mode. This is
-/// how the shell comes back when it crashes.
-fn guard_ward() -> ! {
-    const WARD: u64 = 0;
-    const RESTART: u64 = 1;
-    /// Between looks, and so also the least time between two restarts.
-    const LOOK: u64 = 25;
-    let _ = user::log("supervisor, standing guard over the console");
-    let mut falls: u64 = 0;
+/// Answer whoever asks for the angel list, until `time`.
+fn answer_until(posts: &[Post], time: u64) {
     loop {
-        let _ = user::sleep(LOOK);
-        if user::watch(WARD).is_ok_and(|s| status::kind(s) != status::ALIVE) {
-            falls = falls.saturating_add(1);
-            user::logln!("the console fell; restarting it (restart {falls})");
-            if user::restart(RESTART, falls).is_err() {
-                let _ = user::log("the Keep would not restart the console");
+        let left = time.saturating_sub(user::now());
+        if left == 0 {
+            return;
+        }
+        // There is only one thing to ask him, so the question is empty.
+        match user::listen(ASKED, &mut [], left) {
+            Ok(_) => {
+                let mut list = [0; MAX_LIST];
+                let mut len = 0;
+                for post in posts {
+                    if let Some(state) = post.state {
+                        let angel = Angel::new(post.name, post.role, state, post.falls);
+                        angel.write(&mut list[len..len + RECORD]);
+                        len += RECORD;
+                    }
+                }
+                let _ = user::answer(&list[..len]);
+            }
+            Err(Some(Error::TimedOut)) => return,
+            // He can't listen, so he only looks.
+            Err(_) => {
+                let _ = user::sleep(left);
             }
         }
     }
-}
-
-/// Act as the Drawbridge responder: answer the ward's handshake, pin its
-/// identity, open its sealed report, and send a sealed reply. Returns the
-/// ward's badge on success, or None if any step is refused.
-fn serve_drawbridge() -> Option<u64> {
-    let me = Identity::from_secret(&user::demo_identity::MICHAEL_SECRET);
-    let ward = Identity::from_secret(&CHECK_SECRET).public();
-
-    let mut msg1 = [0u8; MSG1_LEN];
-    let badge = user::recv_blob(REQUEST, &mut msg1).ok()?;
-    let (responder, msg2) = Responder::respond(&me, &ephemeral(b'M'), &msg1).ok()?;
-    user::send_blob(REPLY, &msg2).ok()?;
-
-    let mut msg3 = [0u8; MSG3_LEN];
-    user::recv_blob(REQUEST, &mut msg3).ok()?;
-    let ResponderDone {
-        mut session,
-        peer_identity,
-        ..
-    } = responder.finish(&msg3).ok()?;
-    // Only the task we were paired with may pass.
-    if peer_identity != ward {
-        return None;
-    }
-
-    // Open the ward's sealed report (ciphertext then tag, 48 bytes).
-    let mut incoming = [0u8; 48];
-    user::recv_blob(REQUEST, &mut incoming).ok()?;
-    let mut report = [0u8; 32];
-    let mut tag = [0u8; 16];
-    report.copy_from_slice(&incoming[..32]);
-    tag.copy_from_slice(&incoming[32..]);
-    session.open(&mut report, &tag).ok()?;
-    user::logln!("drawbridge: authenticated task {badge}, opened its sealed report");
-
-    // The ward is now blocked waiting for our reply, so it is alive: a good
-    // moment to prove the Task Writ still sees it.
-    match user::watch(WARD) {
-        Ok(s) if status::kind(s) == status::ALIVE => {
-            user::logln!("task {badge} is alive and well");
-        }
-        _ => {
-            user::logln!("task {badge} is already gone");
-        }
-    }
-
-    // Seal a reply back.
-    let mut reply: [u8; 32] = *b"welcome; you have the watch now.";
-    let rtag = session.seal(&mut reply).ok()?;
-    let mut outgoing = [0u8; 48];
-    outgoing[..32].copy_from_slice(&reply);
-    outgoing[32..].copy_from_slice(&rtag);
-    user::send_blob(REPLY, &outgoing).ok()?;
-
-    Some(badge)
 }

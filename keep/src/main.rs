@@ -35,19 +35,24 @@ mod user;
 use bootinfo::BootInfo;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use frames::{Frames, Range};
-use sched::{Outcome, UpdateRecipe, Writ};
+use sched::{Outcome, RestartRecipe, UpdateRecipe, Writ};
 
-/// The two endpoints the Keep sets aside to connect the supervisor and
-/// the task it watches: one for requests, one for replies.
-const REQUEST_EP: usize = 0;
-const REPLY_EP: usize = 1;
+/// Where each service listens: Michael, the Vault, the ward of the
+/// live-update test, and the other side of the message checks.
+const MICHAEL_EP: usize = 0;
+const VAULT_EP: usize = 1;
+const WARD_EP: usize = 2;
+const PEER_EP: usize = 3;
 
-/// The endpoints a task uses to ask the Vault for a file and hear back.
-const VAULT_REQUEST_EP: usize = 2;
-const VAULT_REPLY_EP: usize = 3;
-
-/// Where the ward of the live-update test waits for word from Raphael.
-const WARD_EP: usize = 4;
+/// Michael's handles: where he listens, and then a Restart Writ for each
+/// angel on his roster (`ROSTER` in user/src/angels.rs).
+const MICHAEL_LISTENS: Writ = Writ::Listen {
+    endpoint: MICHAEL_EP,
+};
+const VAULT_POST: usize = 1;
+const GABRIEL_POST: usize = 3;
+const SHELL_POST: usize = 4;
+const CHECK_POST: usize = 5;
 
 /// The primary ATA bus's I/O ports (0x1F0..0x1F8), which the Vault's I/O
 /// Writ covers so the storage service can drive the disk from ring 3.
@@ -73,8 +78,8 @@ const LOW_MEMORY: u64 = 1 << 20;
 const BOOT_MAP_LIMIT: u64 = 1 << 30;
 
 /// The scheduler's tick.
-const TICK_MS: u32 = 10;
-const TICKS_PER_SECOND: u64 = 1000 / TICK_MS as u64;
+use abi::TICKS_PER_SECOND;
+const TICK_MS: u32 = 1000 / TICKS_PER_SECOND as u32;
 
 /// Set by `selftest` on the kernel command line: report the result to
 /// QEMU and exit instead of idling.
@@ -209,16 +214,8 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
         });
     }
 
-    // Self-healing (test=restart): a ring-3 task that crashes is reloaded
-    // into its own frames and restarted in place, with nothing allocated
-    // after boot. Only that task runs; the Keep exits once it is healed.
-    if boot.value("test") == Some("restart") {
-        run_restart_test(&booted.check, tick_counts);
-    }
-
-    // Supervised healing (test=supervise): Michael watches a crashing angel
-    // and, through a Restart Writ, brings it back — the capability-gated
-    // form of self-healing, driven by the supervisor rather than the Keep.
+    // Healing (test=supervise): Michael watches an angel that crashes and,
+    // through a Restart Writ, brings it back.
     if boot.value("test") == Some("supervise") {
         run_supervise_test(&booted.check, &booted.michael, tick_counts);
     }
@@ -246,44 +243,23 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
                     count: KBD_IO_COUNT,
                 },
                 Writ::Console,
+                Writ::Ask {
+                    endpoint: MICHAEL_EP,
+                    badge: 0,
+                },
             ],
         );
-        spawn_user(
-            "michael",
-            &booted.michael,
-            abi::michael::GUARD,
-            &[
-                Writ::Task { slot: task },
-                restart_writ(task, shell, programs::SHELL),
-            ],
-        );
+        let michael = spawn_user("michael", &booted.michael, 0, &[MICHAEL_LISTENS]);
+        let writ = restart_writ(task, 0, shell, programs::SHELL);
+        sched::grant(michael, SHELL_POST, writ);
         arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);
         kprintln!("[keep] sched: timer on, {TICKS_PER_SECOND} ticks a second");
         kprintln!("[keep] console: shell ready on the keyboard and screen (task {task})");
         sched::become_idle();
     }
 
-    // Everything else runs under the scheduler. Michael comes first, with
-    // Writs to hear from and reply to the task he watches.
-    let michael = spawn_user(
-        "michael",
-        &booted.michael,
-        0,
-        &[
-            Writ::Endpoint {
-                endpoint: REQUEST_EP,
-                send: false,
-                recv: true,
-                badge: 0,
-            },
-            Writ::Endpoint {
-                endpoint: REPLY_EP,
-                send: true,
-                recv: false,
-                badge: 0,
-            },
-        ],
-    );
+    // Everything else runs under the scheduler. Michael comes first.
+    let michael = spawn_user("michael", &booted.michael, 0, &[MICHAEL_LISTENS]);
 
     let watch = match boot.value("test") {
         Some("taskstack") => {
@@ -293,24 +269,28 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
             spawn_kernel("overflow", overflow, 0);
             None
         }
-        Some("crash") => Some((
-            spawn_check(&booted.check, abi::check::CRASH, michael),
-            Watch::Crash,
-            None,
-        )),
+        Some("crash") => {
+            let check = spawn_user("check", &booted.check, abi::check::CRASH, &[]);
+            Some((check, Watch::Crash, None))
+        }
         // Console boot (a GRUB ISO on a plain PC or VM): bring up the Keep,
         // the supervisor and the ring-3 self-check, but nothing that needs
         // QEMU's emulated devices — no Vault (no disk) and no Gabriel (no
         // NE2000). The self-check runs its device-free parts and the Keep
         // idles at the banner.
         _ if boot.has_word("console") => {
-            let check = spawn_check(&booted.check, abi::check::CONSOLE, michael);
+            let check = spawn_check(&booted, abi::check::CONSOLE);
             Some((check, Watch::Checks, None))
         }
         _ => {
-            let check = spawn_check(&booted.check, abi::check::CALLS, michael);
-            spawn_vault(&booted.vault);
-            let gabriel = spawn_gabriel(&booted.gabriel, abi::gabriel::DHCP);
+            let check = spawn_check(&booted, abi::check::CALLS);
+            let vault = spawn_vault(&booted.vault);
+            let writ = restart_writ(vault, 0, &booted.vault, programs::VAULT);
+            sched::grant(michael, VAULT_POST, writ);
+            let role = abi::gabriel::DHCP;
+            let gabriel = spawn_gabriel(&booted.gabriel, role);
+            let writ = restart_writ(gabriel, role, &booted.gabriel, programs::GABRIEL);
+            sched::grant(michael, GABRIEL_POST, writ);
             Some((check, Watch::Checks, Some(gabriel)))
         }
     };
@@ -425,6 +405,8 @@ struct Booted {
     stack_guards: usize,
     michael: user::Program,
     check: user::Program,
+    /// A second copy of `check`, for it to trade messages with.
+    peer: user::Program,
     vault: user::Program,
     gabriel: user::Program,
     /// The ward's next version, for the live-update tests: the "B" slot an
@@ -484,6 +466,7 @@ fn setup_memory(boot: &BootInfo, apic: u64, screen: Option<&bootinfo::Framebuffe
 
     let michael = load_program("michael", programs::MICHAEL, &kernel.space, &mut frames);
     let check = load_program("check", programs::CHECK, &kernel.space, &mut frames);
+    let peer = load_program("peer", programs::CHECK, &kernel.space, &mut frames);
     let vault = load_program("vault", programs::VAULT, &kernel.space, &mut frames);
     let gabriel = load_program("gabriel", programs::GABRIEL, &kernel.space, &mut frames);
     // For the live-update tests, load — while the allocator is still open —
@@ -522,6 +505,7 @@ fn setup_memory(boot: &BootInfo, apic: u64, screen: Option<&bootinfo::Framebuffe
         stack_guards: kernel.guard_pages + kernel.task_stacks,
         michael,
         check,
+        peer,
         vault,
         gabriel,
         update,
@@ -598,94 +582,40 @@ fn spawn_user(name: &'static str, program: &user::Program, arg: u64, caps: &[Wri
     }
 }
 
-/// The right to restart the task in `slot`, which runs `program`, loaded
-/// from `image`.
-fn restart_writ(slot: usize, program: &user::Program, image: &'static [u8]) -> Writ {
-    Writ::Restart {
+/// The right to restart the task in `slot`, which was started in `role` and
+/// runs `program`, loaded from `image`.
+fn restart_writ(slot: usize, role: u64, program: &user::Program, image: &'static [u8]) -> Writ {
+    Writ::Restart(RestartRecipe {
         slot,
+        role,
         entry: program.entry,
         stack_top: program.stack_top,
         space_root: program.space.root(),
         image,
-    }
+    })
 }
 
-/// Start the `check` task in `mode`, give it Writs to trade messages with
-/// the supervisor, and give the supervisor a Task Writ to watch it. Its
-/// send badge is its own slot, so the supervisor learns who reported in.
-fn spawn_check(program: &user::Program, mode: u64, michael: usize) -> usize {
-    let check = spawn_user("check", program, mode, &[]);
-    sched::grant(
-        check,
-        0,
-        Writ::Endpoint {
-            endpoint: REQUEST_EP,
-            send: true,
-            recv: false,
-            badge: check as u64,
-        },
-    );
-    sched::grant(
-        check,
-        1,
-        Writ::Endpoint {
-            endpoint: REPLY_EP,
-            send: false,
-            recv: true,
-            badge: 0,
-        },
-    );
-    // Writs to ask the Vault for a file (handle 2) and hear back (handle 3).
-    sched::grant(
-        check,
-        2,
-        Writ::Endpoint {
-            endpoint: VAULT_REQUEST_EP,
-            send: true,
-            recv: false,
-            badge: check as u64,
-        },
-    );
-    sched::grant(
-        check,
-        3,
-        Writ::Endpoint {
-            endpoint: VAULT_REPLY_EP,
-            send: false,
-            recv: true,
-            badge: 0,
-        },
-    );
-    sched::grant(michael, 2, Writ::Task { slot: check });
-    check
+/// Start the self-check in `role`, with Writs to ask Michael, the Vault and
+/// its peer, which it trades messages with.
+fn spawn_check(booted: &Booted, role: u64) -> usize {
+    let listen = Writ::Listen { endpoint: PEER_EP };
+    spawn_user("peer", &booted.peer, abi::check::PEER, &[listen]);
+    let ask = |endpoint| Writ::Ask { endpoint, badge: 0 };
+    let writs = [ask(MICHAEL_EP), ask(VAULT_EP), ask(PEER_EP)];
+    spawn_user("check", &booted.check, role, &writs)
 }
 
-/// Start the `vault` storage service: an I/O Writ for the ATA bus, a Writ
-/// to receive file requests, and one to send replies. Handles, in order:
-///   0  the ATA bus          1  receive requests          2  send replies
+/// Start the Vault, with an I/O Writ for the ATA bus and its endpoint.
 fn spawn_vault(program: &user::Program) -> usize {
+    let disk = Writ::Io {
+        base: ATA_IO_BASE,
+        count: ATA_IO_COUNT,
+    };
     spawn_user(
         "vault",
         program,
         0,
-        &[
-            Writ::Io {
-                base: ATA_IO_BASE,
-                count: ATA_IO_COUNT,
-            },
-            Writ::Endpoint {
-                endpoint: VAULT_REQUEST_EP,
-                send: false,
-                recv: true,
-                badge: 0,
-            },
-            Writ::Endpoint {
-                endpoint: VAULT_REPLY_EP,
-                send: true,
-                recv: false,
-                badge: 0,
-            },
-        ],
+        &[disk, Writ::Listen { endpoint: VAULT_EP }],
     )
 }
 
@@ -729,100 +659,22 @@ fn wait_for_gabriel(gabriel: usize) -> bool {
     false
 }
 
-/// Self-healing: run the check program in RESTART mode, and each time it
-/// crashes, reload its image into its existing frames and restart it in
-/// place — nothing allocated after boot. The machine exits with success
-/// once the restarted task runs cleanly, proving a crashed task can be
-/// healed. This is the mechanism Michael and Raphael will drive.
-fn run_restart_test(check: &user::Program, tick_counts: u32) -> ! {
-    // A broken program that never stops crashing must not loop forever.
-    const MAX_RESTARTS: u64 = 3;
-
-    let Some(slot) = sched::spawn_user("check", check, abi::check::RESTART, &[]) else {
-        kprintln!("[keep] restart: no task slot for the test");
-        arch::qemu::exit(arch::qemu::EXIT_FAILURE);
-    };
-    arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);
-    kprintln!("[keep] sched: timer on, {TICKS_PER_SECOND} ticks a second");
-
-    let mut generation = 0u64;
-    loop {
-        let outcome = loop {
-            arch::cpu::wait_for_interrupt();
-            if let Some(outcome) = sched::outcome(slot) {
-                break outcome;
-            }
-        };
-        match outcome {
-            Outcome::Faulted if generation < MAX_RESTARTS => {
-                generation += 1;
-                kprintln!(
-                    "[keep] restart: task {slot} (check) crashed; reloading its image and restarting it (generation {generation})"
-                );
-                if let Err(e) = user::reload(&check.space, programs::CHECK) {
-                    kprintln!("[keep] restart: could not reload the task: {e}");
-                    arch::qemu::exit(arch::qemu::EXIT_FAILURE);
-                }
-                let arg = abi::check::RESTART | (generation << 8);
-                if !sched::restart(slot, check.entry, check.stack_top, arg) {
-                    kprintln!("[keep] restart: could not restart the task");
-                    arch::qemu::exit(arch::qemu::EXIT_FAILURE);
-                }
-            }
-            Outcome::Exited(0) => {
-                kprintln!(
-                    "[keep] restart: the reloaded task ran to completion; Rook healed itself"
-                );
-                arch::qemu::exit(arch::qemu::EXIT_SUCCESS);
-            }
-            _ => {
-                kprintln!("[keep] restart: the task did not recover; stopping");
-                arch::qemu::exit(arch::qemu::EXIT_FAILURE);
-            }
-        }
-    }
-}
-
-/// Supervised self-healing: Michael, in heal mode, watches a flaky angel
-/// and restarts it through a Restart Writ when it falls. The Keep spawns
-/// both, then waits for Michael, who exits cleanly once the angel is back.
-/// This proves the supervisor — not only the Keep — can heal a fallen task.
+/// Healing: run an angel that crashes the first time, and Michael with the
+/// Writ to start it again. It passes if the angel then ends well.
 fn run_supervise_test(check: &user::Program, michael: &user::Program, tick_counts: u32) -> ! {
-    // The flaky angel: the check program in RESTART mode, which crashes on
-    // generation 0 and recovers once restarted a generation on.
-    let angel = spawn_user("check", check, abi::check::RESTART, &[]);
-    // Michael holds a Task Writ to watch the angel and a Restart Writ that
-    // carries the recipe to reload it — and nothing else.
-    let supervisor = spawn_user(
-        "michael",
-        michael,
-        abi::michael::HEAL,
-        &[
-            Writ::Task { slot: angel },
-            restart_writ(angel, check, programs::CHECK),
-        ],
-    );
+    let role = abi::check::FALL_ONCE;
+    let angel = spawn_user("check", check, role, &[]);
+    let michael = spawn_user("michael", michael, 0, &[MICHAEL_LISTENS]);
+    let writ = restart_writ(angel, role, check, programs::CHECK);
+    sched::grant(michael, CHECK_POST, writ);
     arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);
     kprintln!("[keep] sched: timer on, {TICKS_PER_SECOND} ticks a second");
 
-    let outcome = loop {
+    while sched::outcome(angel) != Some(Outcome::Exited(0)) {
         arch::cpu::wait_for_interrupt();
-        if let Some(outcome) = sched::outcome(supervisor) {
-            break outcome;
-        }
-    };
-    match outcome {
-        Outcome::Exited(0) => {
-            kprintln!(
-                "[keep] supervise: Michael healed the fallen angel; Rook stands watch over itself"
-            );
-            arch::qemu::exit(arch::qemu::EXIT_SUCCESS);
-        }
-        _ => {
-            kprintln!("[keep] supervise: the supervisor could not heal the angel; stopping");
-            arch::qemu::exit(arch::qemu::EXIT_FAILURE);
-        }
     }
+    kprintln!("[keep] supervise: Michael healed the fallen angel; Rook stands watch over itself");
+    arch::qemu::exit(arch::qemu::EXIT_SUCCESS);
 }
 
 /// Live update, driven by Raphael. The ward runs its A image and waits on
@@ -837,13 +689,8 @@ fn run_update_test(
     raphael: &user::Program,
     tick_counts: u32,
 ) -> ! {
-    let endpoint = |send: bool| Writ::Endpoint {
-        endpoint: WARD_EP,
-        send,
-        recv: !send,
-        badge: 0,
-    };
-    let ward = spawn_user("ward", ward, abi::check::WARD, &[endpoint(false)]);
+    let listen = Writ::Listen { endpoint: WARD_EP };
+    let ward = spawn_user("ward", ward, abi::check::WARD, &[listen]);
     let raphael = spawn_user(
         "raphael",
         raphael,
@@ -857,7 +704,10 @@ fn run_update_test(
                 image_hash: update.image_hash,
                 seal: programs::WARD_SEAL,
             }),
-            endpoint(true),
+            Writ::Ask {
+                endpoint: WARD_EP,
+                badge: 0,
+            },
         ],
     );
     arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);

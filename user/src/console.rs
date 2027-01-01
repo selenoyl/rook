@@ -1,6 +1,6 @@
 //! The screen, for the one task that holds a Console Writ.
 
-use crate::{Refused, abi, sys};
+use crate::{Refused, abi};
 use abi::{call, console};
 use core::fmt::{self, Write};
 
@@ -19,10 +19,10 @@ impl Console {
     /// bytes do. Sent in as many calls as it takes.
     pub fn bytes(self, bytes: &[u8]) -> Result<(), Refused> {
         for part in bytes.chunks(abi::MAX_PRINT as usize) {
-            abi::result(sys::call(
+            crate::call(
                 call::PRINT,
-                [self.writ, part.as_ptr() as u64, part.len() as u64, 0],
-            ))?;
+                [self.writ, part.as_ptr() as u64, part.len() as u64],
+            )?;
         }
         Ok(())
     }

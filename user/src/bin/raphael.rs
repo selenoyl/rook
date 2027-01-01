@@ -18,7 +18,7 @@
 //!
 //! The Keep seeds his capability table at boot:
 //!   handle 0  an Update Writ for the ward
-//!   handle 1  send to the ward
+//!   handle 1  ask the ward
 
 #![no_std]
 #![no_main]
@@ -30,7 +30,9 @@ use user::abi::raphael::REFUSED;
 use user::round_table::round_table;
 
 const UPDATE: u64 = 0;
-const TO_WARD: u64 = 1;
+const WARD: u64 = 1;
+/// How long the new version has to answer.
+const PATIENCE: u64 = 5 * user::TICKS_PER_SECOND;
 
 /// The version of the ward now running; an update may not go below it.
 const RUNNING_VERSION: u64 = 1;
@@ -78,9 +80,13 @@ fn consider() -> Result<(), &'static str> {
     user::update(UPDATE, 0).map_err(|_| "the Keep would not apply it")?;
     let _ = user::log("update applied; the ward comes up anew");
 
-    // Word for the new version. The second message waits until it is ready.
-    for word in 1..=2 {
-        user::send(TO_WARD, [word, 0, 0, 0]).map_err(|_| "the new version can't be reached")?;
+    // The new version should answer where the old one was listening.
+    for question in 1..=2 {
+        let mut answer = [0u8; 1];
+        match user::ask(WARD, &[question], &mut answer, PATIENCE) {
+            Ok(1) if answer == [question] => {}
+            _ => return Err("the new version doesn't answer"),
+        }
     }
     Ok(())
 }

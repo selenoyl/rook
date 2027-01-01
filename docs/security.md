@@ -78,24 +78,18 @@ above. `drawbridge::self_test()` runs a full handshake and sealed exchange
 **in ring 3 at every boot**, and the host tests additionally prove
 tampering (of both the X25519 and the ML-KEM parts), replay, reorder, a
 pinned-identity mismatch and a low-order point are all caught. The caller
-supplies the random seed — in the running demo, Michael and `check` draw
-theirs from the Keep's CSPRNG. Like the crypto beneath it, the protocol is
-**not audited**.
+supplies the random seed, drawn from the Keep's CSPRNG. Like the crypto
+beneath it, the protocol is **not audited**.
 
-And it already runs **between two separate tasks over real endpoints**: at
-every boot, `check` (the initiator) and `michael` (the responder) run the
-handshake through the Keep's message passing — each pinning the other's
-identity — and trade a sealed message, with a small fragmentation layer
-(`send_blob`/`recv_blob`) splitting each handshake message across the
-register-sized IPC packets. The two use fixed demo identity keys, clearly
-marked as such; real ones come from per-device entropy and Castling.
+Inside one machine Rook doesn't need it: the Keep itself carries a message
+from one task to another and says who sent it, and no other task can see it.
 
 Both the key exchange and the identity are hybrid — classical *and*
 post-quantum, so an attacker must break both.
 
-Drawbridge is transport-agnostic — it is just byte messages. Today they
-ride the Keep's in-process IPC; across machines they ride **Courier over
-UDP on an ordinary Wi-Fi or Ethernet network**, the first edition's path.
+Drawbridge is transport-agnostic — it is just byte messages. Across machines
+they ride **UDP on an ordinary Wi-Fi or Ethernet network**, the first
+edition's path, and **Courier** carries what follows.
 Keeping the messages small also lets them survive a low-power mesh link
 (the Pawn edition's LoRa radio), but nothing here is tied to LoRa.
 

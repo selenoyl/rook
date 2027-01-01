@@ -10,24 +10,21 @@ system are named for angels.
 | **Michael** | the supervisor | watches other tasks and brings them back when they fall |
 | **Raphael** | the healer | applies updates, and only sealed ones |
 | **Gabriel** | the messenger | drives the network card and talks to other machines |
-| **The Vault** | storage | drives the disk and serves files over sealed sessions |
+| **The Vault** | storage | drives the disk and serves files |
 | **The shell** | the console | the keyboard and the screen, for a person |
 
 ## Michael: the supervisor
 
 <sub>`user/src/bin/michael.rs`</sub>
 
-In a full boot the Keep starts **Michael**, the supervisor, first. He opens a
-Drawbridge session with the task he watches — authenticating it over an
-endpoint and trading a sealed message — and checks on it through a Task
-Writ. The ring-3 test program checks the system calls, that bad
-arguments and ungranted Writs are refused, that the timer preempts a
-ring-3 loop, that the cryptography is correct, that it can open a
-Drawbridge session with Michael, and that it can read a file from the
-Vault — all over the Keep's message passing.
+Michael watches over the other angels. For each he holds a **Restart Writ**,
+which lets him see how it is doing and have the Keep reload it and start it
+afresh when it falls. That is how the shell comes back. An angel that keeps
+falling rests a little longer each time, so that it can't take up the whole
+machine.
 
-He also heals. With a **Restart Writ** for a task, he can have the Keep reload
-it and start it afresh when it falls. That is how the shell comes back.
+He also keeps the angel list: who stands watch, in what role, and how often
+each has fallen. `angels` in the shell asks him for it.
 
 ## The shell
 
@@ -35,9 +32,9 @@ it and start it afresh when it falls. That is how the shell comes back.
 
 ![The shell](images/shell.png)
 
-The shell holds two Writs, one for the keyboard's ports and one for the
-screen, and nothing else. `help` lists its commands. Up and Down recall
-earlier lines, Ctrl-C drops a line, and Ctrl-L clears the screen.
+The shell holds three Writs: one for the keyboard's ports, one for the screen
+and one to ask Michael. `help` lists its commands. Up and Down recall earlier
+lines, Ctrl-C drops a line, and Ctrl-L clears the screen.
 
 `crash` brings the shell down with a real fault. The Keep ends that one task,
 Michael sees it fall, and a moment later you have a fresh prompt.
@@ -91,19 +88,15 @@ reaching the disk only through a capability.
 - `user::ata` is a small PIO, polled, LBA28 ATA driver. It is a *user*
   program: it reaches the controller only through the Keep's I/O system
   calls, holding an I/O Writ for the primary bus's ports and nothing else.
-- The `vault` task puts the two together — it mounts the disk and serves
-  files to other tasks **over a Drawbridge session**: a client opens the
-  hybrid handshake, then every request and reply is sealed, so storage is
-  encrypted and authenticated end to end. The sealed requests are read,
-  write and delete, so the store is read-write over the channel. At boot
-  the Vault reports the disk's geometry and files, and `check` reads the
-  shipped motd, then writes a file, reads it back and deletes it — all over
-  the sealed channel.
+- The `vault` task puts the two together: it mounts the disk and serves files
+  to the tasks that hold a Writ to ask it. They can read, write and delete.
+  At boot the Vault reports the disk's geometry and files, and `check` reads
+  the shipped motd, then writes a file, reads it back and deletes it.
 
 So the only code that touches the disk hardware is a ring-3 task the Keep
-could end like any other; a bug there cannot corrupt the Keep, and the
-bytes it serves never cross an endpoint in the clear. The on-disk image is
-built by `tools/mkvault.py` and attached to QEMU as an IDE drive.
+could end like any other, and a bug there cannot corrupt the Keep. The
+on-disk image is built by `tools/mkvault.py` and attached to QEMU as an IDE
+drive.
 
 ## Gabriel: on a real wire
 

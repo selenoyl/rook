@@ -251,8 +251,11 @@ impl AddressSpace {
     }
 
     /// Whether every page of `[start, start + len)` is present and carries
-    /// all of `flags`.
+    /// all of `flags`. So an empty range will do wherever it starts.
     fn range_has(&self, start: u64, len: u64, flags: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
         let Some(end) = start.checked_add(len) else {
             return false;
         };
@@ -330,6 +333,46 @@ impl AddressSpace {
         }
         None
     }
+}
+
+/// Copy `len` bytes at `from` in one user space to `to` in another: a
+/// message between two tasks. Returns false, having copied nothing, unless
+/// both ranges are entirely the tasks' own memory and the second is
+/// writable.
+pub fn copy_between(
+    source: &AddressSpace,
+    from: u64,
+    target: &AddressSpace,
+    to: u64,
+    len: u64,
+) -> bool {
+    if !source.user_range_ok(from, len) || !target.user_range_writable(to, len) {
+        return false;
+    }
+    let left_in_page = |phys: u64| PAGE_SIZE - phys % PAGE_SIZE;
+    let mut done = 0;
+    while done < len {
+        // Neither addition can overflow: both ranges were just checked.
+        let (Some((src, _)), Some((dst, _))) =
+            (source.translate(from + done), target.translate(to + done))
+        else {
+            return false;
+        };
+        let step = (len - done).min(left_in_page(src)).min(left_in_page(dst));
+        // SAFETY: the checks above found both pages to be memory of the two
+        // tasks, which the window maps, and `step` ends inside each. The
+        // Keep holds no reference into task memory, and neither task runs
+        // now. `copy` allows the two to be the same page.
+        unsafe {
+            core::ptr::copy(
+                phys_to_virt(src) as *const u8,
+                phys_to_virt(dst) as *mut u8,
+                step as usize,
+            )
+        };
+        done += step;
+    }
+    true
 }
 
 /// Switch CR3 to the tables rooted at `root`. The caller must keep the

@@ -1,11 +1,16 @@
 //! The system call interface between the Keep and user programs.
 //!
 //! A task calls the Keep with `int 0x80`: the call number in rax, its
-//! arguments in rdi, rsi, rdx and r10 (and r8 for the fourth message
-//! word). The result comes back in rax, as a value or, for a call the
-//! Keep refuses, as an error: a small negative number. Message words
-//! travel in rsi, rdx, r10 and r8. Every other register comes back
-//! unchanged.
+//! arguments in rdi, rsi, rdx, r10, r8 and r9. The result comes back in
+//! rax, as a value or, for a call the Keep refuses, as an error: a small
+//! negative number. `LISTEN` returns a second value, in rdx. Every other
+//! register comes back unchanged.
+//!
+//! Tasks talk in questions and answers. One **asks** at an endpoint and
+//! waits; another **listens** there, hears the question and **answers** it.
+//! The Keep copies the bytes from one to the other and tells the listener
+//! who is asking. Every wait has a limit, so nobody hangs on a task that
+//! died.
 //!
 //! A task reaches another task only through an **endpoint**, and only if
 //! it holds a **Writ** for it: an unforgeable capability the Keep placed
@@ -17,6 +22,9 @@
 
 /// The interrupt vector for system calls.
 pub const VECTOR: u8 = 0x80;
+
+/// How often the Keep's clock ticks.
+pub const TICKS_PER_SECOND: u64 = 100;
 
 /// Call numbers.
 pub mod call {
@@ -32,50 +40,58 @@ pub mod call {
     pub const EXIT: u64 = 3;
     /// Timer ticks since the scheduler started.
     pub const NOW: u64 = 4;
-    /// Send a message through an endpoint: `(handle, w0, w1, w2, w3)`.
-    /// Blocks until a task receives it. Needs a Writ with the send right.
-    pub const SEND: u64 = 5;
-    /// Receive a message from an endpoint: `(handle)`. Blocks until a
-    /// task sends one; returns the sender's badge in rax and the four
-    /// words in rsi, rdx, r10, r8. Needs a Writ with the receive right.
-    pub const RECV: u64 = 6;
-    /// Ask after a task a Task Writ names: `(handle)`. Returns its status
-    /// (see `status`). Needs a Task Writ.
-    pub const WATCH: u64 = 7;
+    /// ASK(handle, question, length, room, size, patience): put a question,
+    /// `length` bytes at `question`, to whoever listens at an endpoint, and
+    /// wait for the answer. It goes to `room`, which has `size` bytes, and
+    /// its length is the result. `patience` is how many ticks to wait in
+    /// all, or `FOREVER`. Needs an Ask Writ.
+    pub const ASK: u64 = 5;
+    /// LISTEN(handle, room, size, patience): wait for a question at an
+    /// endpoint. It is copied to `room`. Returns its length, and in rdx the
+    /// asker's badge. A question heard earlier and never answered is given
+    /// up first: its asker gets `Gone`. Needs a Listen Writ.
+    pub const LISTEN: u64 = 6;
+    /// ANSWER(message, length): answer the question heard last. Never waits:
+    /// if the asker has given up, the result is `Gone`. Needs no Writ, as
+    /// only a listener has a question to answer.
+    pub const ANSWER: u64 = 7;
+    /// WATCH(handle): ask after the task a Restart Writ at `handle` names.
+    /// Returns its status (see `status`).
+    pub const WATCH: u64 = 8;
     /// Read one byte from a device register: `(handle, port)`. Returns the
     /// byte. Needs an I/O Writ whose range covers `port`.
-    pub const IO_IN: u64 = 8;
+    pub const IO_IN: u64 = 9;
     /// Write one byte to a device register: `(handle, port, value)`. Needs
     /// an I/O Writ whose range covers `port`.
-    pub const IO_OUT: u64 = 9;
+    pub const IO_OUT: u64 = 10;
     /// Read `words` 16-bit words from a device data port into a buffer:
     /// `(handle, port, address, words)`. Needs an I/O Writ covering `port`.
-    pub const IO_READ: u64 = 10;
+    pub const IO_READ: u64 = 11;
     /// Write `words` 16-bit words from a buffer out to a device data port:
     /// `(handle, port, address, words)`. Needs an I/O Writ covering `port`.
-    pub const IO_WRITE: u64 = 11;
+    pub const IO_WRITE: u64 = 12;
     /// Fill a buffer with cryptographically-random bytes: `(address,
     /// length)`. Needs no Writ; randomness is safe for any task to ask for.
-    pub const RANDOM: u64 = 12;
-    /// RESTART(handle, arg): heal the task a Restart Writ at `handle` names,
-    /// reloading its image and restarting it with `arg`. Needs that Writ,
-    /// and the target must have ended.
-    pub const RESTART: u64 = 13;
+    pub const RANDOM: u64 = 13;
+    /// RESTART(handle, falls): start the task a Restart Writ at `handle`
+    /// names again, with its memory as new. It must have ended. It gets the
+    /// role it was first started with, and `falls` (see `arg`).
+    pub const RESTART: u64 = 14;
     /// UPDATE(handle, arg): live-update the task an Update Writ at `handle`
     /// names, swapping it into its second (B) image and starting it with
     /// `arg`. Needs that Writ. Raphael calls it once a Great Seal verifies.
-    pub const UPDATE: u64 = 14;
+    pub const UPDATE: u64 = 15;
     /// PRINT(handle, address, length): write text to the VGA console at the
     /// cursor (see `console`). Needs a Console Writ, so only the task the
     /// Keep gave the screen to can put words on it.
-    pub const PRINT: u64 = 15;
+    pub const PRINT: u64 = 16;
     /// READ_SEAL(handle, offset, address, length): copy part of the Great
     /// Seal that came with the update an Update Writ at `handle` names.
     /// Returns how many bytes it copied, 0 past the end.
-    pub const READ_SEAL: u64 = 16;
+    pub const READ_SEAL: u64 = 17;
     /// MEASURE(handle, address): write the SHA3-256 hash of the very image
     /// an Update Writ at `handle` would swap in, 32 bytes, to `address`.
-    pub const MEASURE: u64 = 17;
+    pub const MEASURE: u64 = 18;
 }
 
 /// What the text console makes of the bytes PRINT sends it. Printable
@@ -117,10 +133,12 @@ pub const MAX_IO_WORDS: u64 = 256;
 
 /// The longest message LOG takes, in bytes.
 pub const MAX_LOG: u64 = 200;
-/// The longest sleep, in ticks: an hour at 100 ticks a second.
-pub const MAX_SLEEP: u64 = 100 * 60 * 60;
-/// Words in a message passed through an endpoint.
-pub const MSG_WORDS: usize = 4;
+/// The longest sleep, in ticks: an hour.
+pub const MAX_SLEEP: u64 = TICKS_PER_SECOND * 60 * 60;
+/// The longest question or answer, in bytes: two pages.
+pub const MAX_MESSAGE: u64 = 8192;
+/// As the patience of `ASK` or `LISTEN`: wait as long as it takes.
+pub const FOREVER: u64 = u64::MAX;
 
 /// Why the Keep refused a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,8 +148,13 @@ pub enum Error {
     BadAddress = 2,
     TooLong = 3,
     BadArgument = 4,
-    /// The handle names no Writ, or one of the wrong kind or rights.
+    /// The handle names no Writ, or one of the wrong kind.
     BadCapability = 5,
+    /// Patience ran out before anyone answered, or asked.
+    TimedOut = 6,
+    /// The other side is gone: the listener ended or moved on without
+    /// answering, or the asker gave up before the answer came.
+    Gone = 7,
 }
 
 impl Error {
@@ -152,6 +175,8 @@ pub fn result(raw: u64) -> Result<u64, Option<Error>> {
         3 => Some(Error::TooLong),
         4 => Some(Error::BadArgument),
         5 => Some(Error::BadCapability),
+        6 => Some(Error::TimedOut),
+        7 => Some(Error::Gone),
         _ => None,
     })
 }
@@ -177,39 +202,39 @@ pub mod status {
     }
 }
 
-/// Modes for `check`, the Keep's user-mode test program.
+/// The one argument a program starts with: its role in the low byte, and
+/// above that how many times it has fallen and been started again.
+pub mod arg {
+    pub const fn new(role: u64, falls: u64) -> u64 {
+        falls << 8 | role & 0xff
+    }
+    pub const fn role(arg: u64) -> u64 {
+        arg & 0xff
+    }
+    pub const fn falls(arg: u64) -> u64 {
+        arg >> 8
+    }
+}
+
+/// Roles for `check`, the Keep's user-mode test program.
 pub mod check {
-    /// Check the system calls, capabilities and message passing, then
-    /// exit with 0.
+    /// Check the system calls, Writs, messages and services, then exit
+    /// with 0.
     pub const CALLS: u64 = 0;
     /// Crash on purpose, to show the Keep ends a crashed task cleanly and
     /// keeps running.
     pub const CRASH: u64 = 1;
-    /// Self-healing: crash on generation 0, then on each restart log a
-    /// `.data` marker proving memory was re-initialised, and exit once past
-    /// generation 0. The generation rides in the argument above the low
-    /// byte (`RESTART | generation << 8`).
-    pub const RESTART: u64 = 2;
+    /// Crash the first time. Started again after that, log a marker in
+    /// `.data` that shows its memory is as new, and exit with 0.
+    pub const FALL_ONCE: u64 = 2;
     /// The ward of the live-update test: wait on an endpoint to be updated.
     /// Its next version is a different program, `ward`.
     pub const WARD: u64 = 3;
-    /// Like `CALLS`, but skip the parts that need real devices — the Vault's
-    /// disk above all — so the self-check runs on hardware that has none.
-    /// Used by the console boot (a GRUB ISO on a plain PC or VM).
+    /// Like `CALLS`, but skip the parts that need real devices, so that it
+    /// runs on a machine that has none of them.
     pub const CONSOLE: u64 = 4;
-}
-
-/// Roles for `michael`, the supervisor, chosen with the task's start
-/// argument.
-pub mod michael {
-    /// Watch the ward over a Drawbridge session and report how it ends.
-    pub const WATCH: u64 = 0;
-    /// Heal mode: watch a ward and, when it falls, restart it through a
-    /// Restart Writ until it recovers.
-    pub const HEAL: u64 = 1;
-    /// Guard mode: watch a ward for good, restarting it through a Restart
-    /// Writ every time it falls. Its argument is how often it has fallen.
-    pub const GUARD: u64 = 2;
+    /// The other side of the message checks: listen, and do as asked.
+    pub const PEER: u64 = 5;
 }
 
 /// Roles for `gabriel`, the network messenger, chosen with the task's

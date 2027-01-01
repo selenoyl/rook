@@ -15,10 +15,17 @@
 //! Slot 0 is the idle task: the boot thread, which becomes it once boot
 //! is done. It runs only when no other task is ready, and never sleeps
 //! or exits.
+//!
+//! Messages live here too, since they are mostly waiting. A task asks at an
+//! endpoint and waits for the answer; another listens there. An endpoint is
+//! only a number: who waits for whom is written in the tasks' own states
+//! and nowhere else, so a task that ends or starts afresh leaves nothing
+//! stale behind.
 
 #![forbid(unsafe_code)]
 
 use crate::arch::layout::{TASK_SLOTS, stack_top};
+use crate::arch::paging::AddressSpace;
 use crate::arch::sync::Exclusive;
 use crate::arch::task::Context;
 use crate::arch::{cpu, gdt, paging};
@@ -29,18 +36,19 @@ pub const MAX_TASKS: usize = TASK_SLOTS;
 const IDLE: usize = 0;
 /// Writs a task may hold at once.
 pub const CAPS_PER_TASK: usize = 8;
-/// Endpoints the Keep sets aside at boot.
-pub const MAX_ENDPOINTS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Ready,
     Running,
-    /// Waiting for the clock to reach this tick.
-    Sleeping(u64),
-    /// Blocked sending to, or receiving from, this endpoint.
-    BlockedSend(usize),
-    BlockedRecv(usize),
+    /// Waiting for its deadline and nothing else.
+    Sleeping,
+    /// Has a question for whoever listens at this endpoint.
+    Asking(usize),
+    /// The task in this slot heard its question and owes it an answer.
+    AwaitingAnswer(usize),
+    /// Waiting for a question at this endpoint.
+    Listening(usize),
     Exited,
 }
 
@@ -57,29 +65,16 @@ pub enum Outcome {
 /// table. A task names one by its index there and can't make one up.
 #[derive(Clone, Copy)]
 pub enum Writ {
-    /// The right to send to and/or receive from an endpoint. A message
-    /// sent through it is stamped with `badge`, so the receiver learns
-    /// which sender it came from.
-    Endpoint {
-        endpoint: usize,
-        send: bool,
-        recv: bool,
-        badge: u64,
-    },
-    /// The right to ask after another task (watch it).
-    Task { slot: usize },
-    /// The right to restart task `slot` — the supervisor's authority to
-    /// heal a fallen angel. The Writ also carries the recipe the Keep needs
-    /// to reload it: its entry, stack top, address-space root and image. A
-    /// holder can restart only this one task, and only the Keep ever reads
-    /// these fields; the holder passes the Writ by handle, not by value.
-    Restart {
-        slot: usize,
-        entry: u64,
-        stack_top: u64,
-        space_root: u64,
-        image: &'static [u8],
-    },
+    /// The right to ask at an endpoint. The listener is told `badge`, which
+    /// the asker can't change, so it knows who is asking.
+    Ask { endpoint: usize, badge: u64 },
+    /// The right to listen at an endpoint, and answer what it hears.
+    Listen { endpoint: usize },
+    /// The right to watch task `slot`, and to start it again once it has
+    /// ended: the supervisor's authority to heal a fallen angel. The Writ
+    /// also carries what the Keep needs to reload it; only the Keep ever
+    /// reads that, as the holder passes the Writ by handle, not by value.
+    Restart(RestartRecipe),
     /// The right to live-update task `slot`: swap it into `space_root`, a
     /// second image of its program built and loaded at boot (the A/B "B"
     /// slot). Like a Restart Writ it carries the recipe — the new entry and
@@ -96,6 +91,18 @@ pub enum Writ {
     Console,
 }
 
+/// What a Restart Writ carries.
+#[derive(Clone, Copy)]
+pub struct RestartRecipe {
+    pub slot: usize,
+    /// The role the task was first started in.
+    pub role: u64,
+    pub entry: u64,
+    pub stack_top: u64,
+    pub space_root: u64,
+    pub image: &'static [u8],
+}
+
 /// What an Update Writ carries.
 #[derive(Clone, Copy)]
 pub struct UpdateRecipe {
@@ -109,27 +116,19 @@ pub struct UpdateRecipe {
     pub seal: &'static [u8],
 }
 
-/// A FIFO of tasks waiting on an endpoint, linked through `Task::wait_next`
-/// so it needs no memory of its own.
+/// Bytes in a task's own memory: a message, or room for one. Checked when
+/// the task names them, and again when they are copied.
 #[derive(Clone, Copy)]
-struct Waiters {
-    head: Option<usize>,
-    tail: Option<usize>,
+pub struct Span {
+    pub address: u64,
+    pub length: u64,
 }
 
-impl Waiters {
-    const EMPTY: Waiters = Waiters {
-        head: None,
-        tail: None,
+impl Span {
+    const NONE: Span = Span {
+        address: 0,
+        length: 0,
     };
-}
-
-/// An endpoint: where senders and receivers meet. One of the two queues
-/// is always empty — a waiter means no partner was ready.
-#[derive(Clone, Copy)]
-struct Endpoint {
-    senders: Waiters,
-    receivers: Waiters,
 }
 
 struct Task {
@@ -141,24 +140,58 @@ struct Task {
     context: Option<Context>,
     /// The Writs this task holds.
     caps: [Option<Writ>; CAPS_PER_TASK],
-    /// The badge to stamp on a message, while blocked sending.
-    badge_out: u64,
-    /// The next task in an endpoint's wait queue.
-    wait_next: Option<usize>,
+    /// The wait it is in, while it is waiting.
+    wait: Wait,
     /// How it ended, once it has.
     outcome: Option<Outcome>,
     /// Timer ticks that found this task running.
     ticks: u64,
 }
 
+impl Task {
+    /// End its wait: the call it is waiting in returns `result`.
+    fn wake(&mut self, result: u64) {
+        if let Some(context) = self.context.as_ref() {
+            context.set_result(result);
+        }
+        self.state = State::Ready;
+    }
+}
+
+/// What a waiting task is waiting with.
+#[derive(Clone, Copy)]
+struct Wait {
+    /// The tick at which it gives up, or for a sleeper wakes.
+    deadline: u64,
+    /// Its place in line: of the tasks waiting for the same thing, the one
+    /// with the lowest number came first.
+    turn: u64,
+    /// An asker's question and badge.
+    question: Span,
+    badge: u64,
+    /// Where an asker wants its answer, or a listener the question.
+    room: Span,
+}
+
+impl Wait {
+    const NONE: Wait = Wait {
+        deadline: 0,
+        turn: 0,
+        question: Span::NONE,
+        badge: 0,
+        room: Span::NONE,
+    };
+}
+
 struct Scheduler {
     tasks: [Option<Task>; MAX_TASKS],
-    endpoints: [Endpoint; MAX_ENDPOINTS],
     current: usize,
     /// The address space now loaded, so a switch to the same one is free.
     current_root: u64,
     /// Ticks since the timer started.
     now: u64,
+    /// How many waits there have been, for `Wait::turn`.
+    waits: u64,
 }
 
 static SCHEDULER: Exclusive<Scheduler> = Exclusive::new(Scheduler::new());
@@ -172,20 +205,16 @@ impl Scheduler {
             space_root: 0,
             context: None,
             caps: [None; CAPS_PER_TASK],
-            badge_out: 0,
-            wait_next: None,
+            wait: Wait::NONE,
             outcome: None,
             ticks: 0,
         });
         Scheduler {
             tasks,
-            endpoints: [Endpoint {
-                senders: Waiters::EMPTY,
-                receivers: Waiters::EMPTY,
-            }; MAX_ENDPOINTS],
             current: IDLE,
             current_root: 0,
             now: 0,
+            waits: 0,
         }
     }
 
@@ -199,108 +228,84 @@ impl Scheduler {
         self.task(slot)?.caps.get(handle).copied().flatten()
     }
 
-    /// Add `slot` to the back of a wait queue, linked through `wait_next`.
-    fn enqueue(&mut self, queue: Waiters, slot: usize) -> Waiters {
-        if let Some(task) = self.task(slot) {
-            task.wait_next = None;
+    /// Of the tasks in `state`, the one that has waited longest.
+    fn first_in_line(&self, state: State) -> Option<usize> {
+        self.tasks
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, task)| match task {
+                Some(task) if task.state == state => Some((task.wait.turn, slot)),
+                _ => None,
+            })
+            .min()
+            .map(|(_, slot)| slot)
+    }
+
+    /// The running task, whose registers are `current`, waits in `state`
+    /// until something wakes it or its `patience` runs out. The caller
+    /// fills in the rest of `wait`, then picks the next task to run.
+    fn begin_wait(&mut self, state: State, patience: u64, wait: Wait, current: Context) {
+        self.waits = self.waits.wrapping_add(1);
+        let (turn, deadline) = (self.waits, self.now.saturating_add(patience));
+        if let Some(task) = self.task(self.current) {
+            task.state = state;
+            task.context = Some(current);
+            task.wait = Wait {
+                deadline,
+                turn,
+                ..wait
+            };
         }
-        match queue.tail {
-            None => Waiters {
-                head: Some(slot),
-                tail: Some(slot),
-            },
-            Some(prev) => {
-                if let Some(task) = self.task(prev) {
-                    task.wait_next = Some(slot);
+    }
+
+    /// End every wait whose time is up.
+    fn end_overdue_waits(&mut self) {
+        let now = self.now;
+        for task in self.tasks.iter_mut().flatten() {
+            let result = match task.state {
+                State::Ready | State::Running | State::Exited => continue,
+                _ if task.wait.deadline > now => continue,
+                State::Sleeping => 0,
+                State::Asking(_) | State::AwaitingAnswer(_) | State::Listening(_) => {
+                    Error::TimedOut.to_raw()
                 }
-                Waiters {
-                    head: queue.head,
-                    tail: Some(slot),
-                }
+            };
+            task.wake(result);
+        }
+    }
+
+    /// Wake whoever waits for an answer from `slot`, which won't come: that
+    /// task ended, starts afresh, or went on to the next question.
+    fn leave_unanswered(&mut self, slot: usize) {
+        for task in self.tasks.iter_mut().flatten() {
+            if task.state == State::AwaitingAnswer(slot) {
+                task.wake(Error::Gone.to_raw());
             }
         }
     }
 
-    /// Take the task at the front of a wait queue.
-    fn dequeue(&mut self, queue: Waiters) -> (Waiters, Option<usize>) {
-        let Some(head) = queue.head else {
-            return (queue, None);
-        };
-        let next = self.task(head).and_then(|t| t.wait_next);
-        let rest = match next {
-            None => Waiters::EMPTY,
-            Some(_) => Waiters {
-                head: next,
-                tail: queue.tail,
-            },
-        };
-        (rest, Some(head))
-    }
-
-    /// Take `slot` out of the wait queue it is blocked in, if any, keeping
-    /// the others in order. A task that is given a fresh start must leave
-    /// the queue first: a stale entry would hand the next message to a task
-    /// that isn't waiting for it, and lose whoever is queued behind.
-    fn leave_queue(&mut self, slot: usize) {
-        let (endpoint, sending) = match self.task(slot).map(|t| t.state) {
-            Some(State::BlockedSend(endpoint)) => (endpoint, true),
-            Some(State::BlockedRecv(endpoint)) => (endpoint, false),
-            _ => return,
-        };
-        let Some(mut old) = self.endpoints.get(endpoint).map(|e| match sending {
-            true => e.senders,
-            false => e.receivers,
-        }) else {
-            return;
-        };
-        let mut kept = Waiters::EMPTY;
-        while let (rest, Some(waiting)) = self.dequeue(old) {
-            old = rest;
-            if waiting != slot {
-                kept = self.enqueue(kept, waiting);
-            }
-        }
-        if let Some(e) = self.endpoints.get_mut(endpoint) {
-            match sending {
-                true => e.senders = kept,
-                false => e.receivers = kept,
-            }
-        }
-    }
-
-    /// Save the interrupted task's registers and pick the next task,
-    /// pointing the CPU at its address space and kernel stack.
+    /// The running task was interrupted, yielded or ended. Save its
+    /// registers, unless it ended, and run the next task.
     fn reschedule(&mut self, interrupted: Context, tick: bool) -> Context {
         if tick {
             self.now = self.now.wrapping_add(1);
-            let now = self.now;
             if let Some(task) = self.task(self.current) {
                 task.ticks = task.ticks.wrapping_add(1);
             }
-            for task in self.tasks.iter_mut().flatten() {
-                if let State::Sleeping(until) = task.state
-                    && until <= now
-                {
-                    task.state = State::Ready;
-                }
-            }
+            self.end_overdue_waits();
         }
-
-        let Some(task) = self.task(self.current) else {
-            return interrupted; // the running task always has a slot
-        };
-        match task.state {
-            State::Running => {
-                task.state = State::Ready;
-                task.context = Some(interrupted);
-            }
-            State::Exited => {} // never resumed, so its registers go
-            // Ready, sleeping or blocked: keep its registers to resume.
-            State::Ready | State::Sleeping(_) | State::BlockedSend(_) | State::BlockedRecv(_) => {
-                task.context = Some(interrupted)
-            }
+        if let Some(task) = self.task(self.current)
+            && task.state == State::Running
+        {
+            task.state = State::Ready;
+            task.context = Some(interrupted);
         }
+        self.run_next()
+    }
 
+    /// Pick the next ready task and point the CPU at its address space and
+    /// kernel stack. Returns its registers, to resume.
+    fn run_next(&mut self) -> Context {
         let next = self.next_after(self.current);
         self.current = next;
         self.apply_space(next);
@@ -340,97 +345,117 @@ impl Scheduler {
             .unwrap_or(IDLE)
     }
 
-    /// Send a message through the endpoint a send Writ at `handle` names:
-    /// hand it to a waiting receiver and keep running, or block until one
-    /// arrives. The message words are in the sender's own frame.
-    fn send(&mut self, handle: u64, current: Context) -> Context {
-        let cur = self.current;
-        let Some(Writ::Endpoint {
-            endpoint,
-            send: true,
+    /// Copy a message from one task's memory to room in another's.
+    fn carry(&mut self, from: usize, what: Span, to: usize, room: Span) -> Result<u64, Error> {
+        if what.length > room.length {
+            return Err(Error::TooLong);
+        }
+        let root = |task: Option<&mut Task>| task.map(|t| t.space_root);
+        let (Some(from), Some(to)) = (root(self.task(from)), root(self.task(to))) else {
+            return Err(Error::Gone);
+        };
+        let (from, to) = (AddressSpace::from_root(from), AddressSpace::from_root(to));
+        if paging::copy_between(&from, what.address, &to, room.address, what.length) {
+            Ok(what.length)
+        } else {
+            Err(Error::BadAddress)
+        }
+    }
+
+    /// If someone asks at `endpoint` and someone listens there, hand the
+    /// question over. A question the listener has no room for goes back to
+    /// its asker, and the next in line has its turn.
+    fn meet(&mut self, endpoint: usize) {
+        while let Some(listener) = self.first_in_line(State::Listening(endpoint))
+            && let Some(asker) = self.first_in_line(State::Asking(endpoint))
+        {
+            let room = self.task(listener).map_or(Span::NONE, |t| t.wait.room);
+            let wait = self.task(asker).map_or(Wait::NONE, |t| t.wait);
+            let carried = self.carry(asker, wait.question, listener, room);
+            if let Some(task) = self.task(asker) {
+                match carried {
+                    Ok(_) => task.state = State::AwaitingAnswer(listener),
+                    Err(e) => task.wake(e.to_raw()),
+                }
+            }
+            if let Ok(length) = carried
+                && let Some(task) = self.task(listener)
+            {
+                task.wake(length);
+                if let Some(context) = task.context.as_ref() {
+                    context.set_badge(wait.badge);
+                }
+            }
+        }
+    }
+
+    /// Ask at the endpoint that an Ask Writ at `handle` names, and wait for
+    /// the answer.
+    fn ask(
+        &mut self,
+        handle: u64,
+        question: Span,
+        room: Span,
+        patience: u64,
+        current: Context,
+    ) -> Context {
+        let Some(Writ::Ask { endpoint, badge }) = self.cap(self.current, handle) else {
+            current.set_result(Error::BadCapability.to_raw());
+            return current;
+        };
+        let wait = Wait {
+            question,
             badge,
-            ..
-        }) = self.cap(cur, handle)
-        else {
+            room,
+            ..Wait::NONE
+        };
+        self.begin_wait(State::Asking(endpoint), patience, wait, current);
+        self.meet(endpoint);
+        self.end_overdue_waits();
+        self.run_next()
+    }
+
+    /// Listen at the endpoint that a Listen Writ at `handle` names, for the
+    /// question that has waited longest or the next to come.
+    fn listen(&mut self, handle: u64, room: Span, patience: u64, current: Context) -> Context {
+        let Some(Writ::Listen { endpoint }) = self.cap(self.current, handle) else {
             current.set_result(Error::BadCapability.to_raw());
             return current;
         };
-        if endpoint >= MAX_ENDPOINTS {
-            current.set_result(Error::BadCapability.to_raw());
-            return current;
-        }
-        let (rest, receiver) = self.dequeue(self.endpoints[endpoint].receivers);
-        self.endpoints[endpoint].receivers = rest;
-        if let Some(recv_slot) = receiver {
-            let words = current.message();
-            if let Some(task) = self.task(recv_slot) {
-                if let Some(ctx) = task.context.as_ref() {
-                    ctx.deliver(badge, words);
-                }
-                task.state = State::Ready;
-            }
-            current.set_result(0);
-            current
-        } else {
-            if let Some(task) = self.task(cur) {
-                task.state = State::BlockedSend(endpoint);
-                task.badge_out = badge;
-            }
-            let queue = self.enqueue(self.endpoints[endpoint].senders, cur);
-            self.endpoints[endpoint].senders = queue;
-            self.reschedule(current, false)
-        }
+        self.leave_unanswered(self.current);
+        let wait = Wait { room, ..Wait::NONE };
+        self.begin_wait(State::Listening(endpoint), patience, wait, current);
+        self.meet(endpoint);
+        self.end_overdue_waits();
+        self.run_next()
     }
 
-    /// Receive a message through the endpoint a receive Writ at `handle`
-    /// names: take a waiting sender's message, or block until one sends.
-    fn recv(&mut self, handle: u64, current: Context) -> Context {
+    /// Answer the question the running task heard last. Returns the result
+    /// of its call.
+    fn answer(&mut self, message: Span) -> u64 {
         let cur = self.current;
-        let Some(Writ::Endpoint {
-            endpoint,
-            recv: true,
-            ..
-        }) = self.cap(cur, handle)
-        else {
-            current.set_result(Error::BadCapability.to_raw());
-            return current;
+        let Some(asker) = self.first_in_line(State::AwaitingAnswer(cur)) else {
+            return Error::Gone.to_raw();
         };
-        if endpoint >= MAX_ENDPOINTS {
-            current.set_result(Error::BadCapability.to_raw());
-            return current;
-        }
-        let (rest, sender) = self.dequeue(self.endpoints[endpoint].senders);
-        self.endpoints[endpoint].senders = rest;
-        if let Some(send_slot) = sender {
-            let mut words = [0u64; 4];
-            let mut badge = 0;
-            if let Some(task) = self.task(send_slot) {
-                if let Some(ctx) = task.context.as_ref() {
-                    words = ctx.message();
-                    ctx.set_result(0);
+        let room = self.task(asker).map_or(Span::NONE, |t| t.wait.room);
+        match self.carry(cur, message, asker, room) {
+            Ok(length) => {
+                if let Some(task) = self.task(asker) {
+                    task.wake(length);
                 }
-                badge = task.badge_out;
-                task.state = State::Ready;
+                0
             }
-            current.deliver(badge, words);
-            current
-        } else {
-            if let Some(task) = self.task(cur) {
-                task.state = State::BlockedRecv(endpoint);
-            }
-            let queue = self.enqueue(self.endpoints[endpoint].receivers, cur);
-            self.endpoints[endpoint].receivers = queue;
-            self.reschedule(current, false)
+            // The asker still waits, for an answer that fits.
+            Err(e) => e.to_raw(),
         }
     }
 
-    /// Report the status of the task a Task Writ at `handle` names.
-    fn watch(&mut self, handle: u64, current: Context) -> Context {
-        let Some(Writ::Task { slot }) = self.cap(self.current, handle) else {
-            current.set_result(Error::BadCapability.to_raw());
-            return current;
+    /// The status of the task that a Restart Writ at `handle` names.
+    fn watch(&mut self, handle: u64) -> u64 {
+        let Some(Writ::Restart(recipe)) = self.cap(self.current, handle) else {
+            return Error::BadCapability.to_raw();
         };
-        let status = match self.task(slot) {
+        match self.task(recipe.slot) {
             Some(task) => match (task.state, task.outcome) {
                 (State::Exited, Some(Outcome::Exited(code))) => {
                     abi::status::encode(abi::status::EXITED, code)
@@ -439,9 +464,7 @@ impl Scheduler {
                 _ => abi::status::ALIVE,
             },
             None => abi::status::encode(abi::status::EXITED, 0),
-        };
-        current.set_result(status);
-        current
+        }
     }
 }
 
@@ -527,7 +550,7 @@ fn reset_task(
     arg: u64,
 ) -> Option<()> {
     let context = Context::reenter_user(slot, entry, stack_top, arg)?;
-    s.leave_queue(slot);
+    s.leave_unanswered(slot);
     let task = s.task(slot)?;
     *task = Task {
         name: task.name,
@@ -535,8 +558,7 @@ fn reset_task(
         space_root: root,
         context: Some(context),
         caps: task.caps, // keep the authority the task already held
-        badge_out: 0,
-        wait_next: None,
+        wait: Wait::NONE,
         outcome: None,
         ticks: 0,
     };
@@ -574,8 +596,7 @@ fn place(
             space_root: root,
             context: Some(context),
             caps: table,
-            badge_out: 0,
-            wait_next: None,
+            wait: Wait::NONE,
             outcome: None,
             ticks: 0,
         });
@@ -592,26 +613,35 @@ pub fn switch(interrupted: Context) -> Context {
     reschedule(interrupted, false)
 }
 
-/// Send through an endpoint. Returns the task to resume.
-pub fn send(handle: u64, current: Context) -> Context {
-    match SCHEDULER.with(|s| s.send(handle, current)) {
+/// Ask at an endpoint. Returns the task to resume.
+pub fn ask(handle: u64, question: Span, room: Span, patience: u64, current: Context) -> Context {
+    match SCHEDULER.with(|s| s.ask(handle, question, room, patience, current)) {
         Some(next) => next,
         None => crate::fail_closed(),
     }
 }
 
-/// Receive from an endpoint. Returns the task to resume.
-pub fn recv(handle: u64, current: Context) -> Context {
-    match SCHEDULER.with(|s| s.recv(handle, current)) {
+/// Listen at an endpoint. Returns the task to resume.
+pub fn listen(handle: u64, room: Span, patience: u64, current: Context) -> Context {
+    match SCHEDULER.with(|s| s.listen(handle, room, patience, current)) {
         Some(next) => next,
         None => crate::fail_closed(),
     }
 }
 
-/// Report a watched task's status into the caller's result.
-pub fn watch(handle: u64, current: Context) -> Context {
-    match SCHEDULER.with(|s| s.watch(handle, current)) {
-        Some(next) => next,
+/// Answer the question the running task heard last. Returns the result of
+/// its call.
+pub fn answer(message: Span) -> u64 {
+    match SCHEDULER.with(|s| s.answer(message)) {
+        Some(result) => result,
+        None => crate::fail_closed(),
+    }
+}
+
+/// The status of a task the running one may watch: the result of its call.
+pub fn watch(handle: u64) -> u64 {
+    match SCHEDULER.with(|s| s.watch(handle)) {
+        Some(result) => result,
         None => crate::fail_closed(),
     }
 }
@@ -631,24 +661,13 @@ pub fn io_allows(handle: u64, port: u16) -> bool {
         .unwrap_or(false)
 }
 
-/// The restart recipe named by a Restart Writ the running task holds at
-/// `handle`: the target slot, and what the Keep needs to reload it. None if
-/// the handle holds no Restart Writ, so the syscall can refuse.
-#[allow(clippy::type_complexity)]
-pub fn restart_recipe(handle: u64) -> Option<(usize, u64, u64, u64, &'static [u8])> {
+/// What the Keep needs to restart the task that a Restart Writ the running
+/// task holds at `handle` names. None if there is no such Writ there.
+pub fn restart_recipe(handle: u64) -> Option<RestartRecipe> {
     SCHEDULER
-        .with(|s| {
-            let cur = s.current;
-            match s.cap(cur, handle) {
-                Some(Writ::Restart {
-                    slot,
-                    entry,
-                    stack_top,
-                    space_root,
-                    image,
-                }) => Some((slot, entry, stack_top, space_root, image)),
-                _ => None,
-            }
+        .with(|s| match s.cap(s.current, handle) {
+            Some(Writ::Restart(recipe)) => Some(recipe),
+            _ => None,
         })
         .flatten()
 }
@@ -688,15 +707,15 @@ pub fn kill_current(interrupted: Context) -> Context {
 /// A user task called sleep: wait at least `ticks` ticks, then run the
 /// next task. The task resumes where it left off.
 pub fn sleep_current(ticks: u64, interrupted: Context) -> Context {
-    SCHEDULER.with(|s| {
-        let now = s.now;
-        if s.current != IDLE
-            && let Some(task) = s.task(s.current)
-        {
-            task.state = State::Sleeping(now.saturating_add(ticks));
-        }
+    let next = SCHEDULER.with(|s| {
+        s.begin_wait(State::Sleeping, ticks, Wait::NONE, interrupted);
+        s.end_overdue_waits();
+        s.run_next()
     });
-    reschedule(interrupted, false)
+    match next {
+        Some(next) => next,
+        None => crate::fail_closed(),
+    }
 }
 
 /// A user task called exit: end it with `code`, then run the next task.
@@ -714,6 +733,7 @@ fn finish(outcome: Outcome) {
         {
             task.state = State::Exited;
             task.outcome = Some(outcome);
+            s.leave_unanswered(current);
         }
     });
 }

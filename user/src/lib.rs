@@ -11,6 +11,7 @@
 #[allow(unsafe_code)]
 pub mod sys;
 
+pub mod angels;
 pub mod ata;
 pub mod console;
 pub mod ne2000;
@@ -18,13 +19,22 @@ pub mod ps2;
 pub mod round_table;
 
 pub use abi;
-pub use abi::Error;
 use abi::call;
+pub use abi::{Error, FOREVER, TICKS_PER_SECOND};
 use core::fmt::{self, Write};
 
 /// A call the Keep refused, with the error it gave, if it gave a known
 /// one.
 pub type Refused = Option<Error>;
+
+/// Make a call of up to six arguments.
+pub fn call<const N: usize>(number: u64, args: [u64; N]) -> Result<u64, Refused> {
+    let mut all = [0; 6];
+    for (slot, arg) in all.iter_mut().zip(args) {
+        *slot = arg;
+    }
+    abi::result(sys::call(number, all).0)
+}
 
 /// Write `message` to the boot log, under this task's name.
 pub fn log(message: &str) -> Result<(), Refused> {
@@ -68,75 +78,84 @@ macro_rules! logln {
 
 /// LOG with any address and length, valid or not.
 pub fn log_raw(address: u64, length: u64) -> Result<(), Refused> {
-    abi::result(sys::call(call::LOG, [address, length, 0, 0])).map(|_| ())
+    call(call::LOG, [address, length]).map(drop)
 }
 
 /// Let other tasks run.
 pub fn yield_now() -> Result<(), Refused> {
-    abi::result(sys::call(call::YIELD, [0; 4])).map(|_| ())
+    call(call::YIELD, []).map(drop)
 }
 
 /// Sleep for `ticks` timer ticks.
 pub fn sleep(ticks: u64) -> Result<(), Refused> {
-    abi::result(sys::call(call::SLEEP, [ticks, 0, 0, 0])).map(|_| ())
+    call(call::SLEEP, [ticks]).map(drop)
 }
 
 /// Timer ticks since the scheduler started.
 pub fn now() -> u64 {
-    abi::result(sys::call(call::NOW, [0; 4])).unwrap_or(0)
+    call(call::NOW, []).unwrap_or(0)
 }
 
 /// End this task.
 pub fn exit(code: u64) -> ! {
-    sys::call(call::EXIT, [code, 0, 0, 0]);
     // The Keep never returns from EXIT; if it somehow did, keep asking.
     loop {
-        sys::call(call::EXIT, [code, 0, 0, 0]);
+        let _ = call(call::EXIT, [code]);
     }
 }
 
-/// Send the four `words` through the endpoint `handle` names, blocking
-/// until a task receives them. Needs a Writ with the send right.
-pub fn send(handle: u64, words: [u64; abi::MSG_WORDS]) -> Result<(), Refused> {
-    abi::result(sys::send(handle, words)).map(|_| ())
+/// Put `question` to whoever listens at the endpoint an Ask Writ at `handle`
+/// names, and wait for the answer, for `patience` ticks in all. It goes into
+/// `room`; returns its length.
+pub fn ask(handle: u64, question: &[u8], room: &mut [u8], patience: u64) -> Result<usize, Refused> {
+    let (ask, len) = (question.as_ptr() as u64, question.len() as u64);
+    let (answer, size) = (room.as_mut_ptr() as u64, room.len() as u64);
+    call(call::ASK, [handle, ask, len, answer, size, patience]).map(|length| length as usize)
 }
 
-/// Receive a message from the endpoint `handle` names, blocking until a
-/// task sends one. Returns the sender's badge and the four words. Needs a
-/// Writ with the receive right.
-pub fn recv(handle: u64) -> Result<(u64, [u64; abi::MSG_WORDS]), Refused> {
-    let (badge, words) = sys::recv(handle);
-    abi::result(badge).map(|badge| (badge, words))
+/// Wait for a question at the endpoint a Listen Writ at `handle` names, for
+/// `patience` ticks at most. It goes into `room`; returns who asks, by their
+/// badge, and the question's length. `answer` it before listening again:
+/// its asker is waiting.
+pub fn listen(handle: u64, room: &mut [u8], patience: u64) -> Result<(u64, usize), Refused> {
+    let (address, size) = (room.as_mut_ptr() as u64, room.len() as u64);
+    let (result, badge) = sys::call(call::LISTEN, [handle, address, size, patience, 0, 0]);
+    abi::result(result).map(|length| (badge, length as usize))
 }
 
-/// Ask the Keep how the task a Task Writ names is doing. Decode the
+/// Answer the question heard last. Refused with `Gone` if its asker has
+/// given up, and with `TooLong` if it has no room for so long an answer: then
+/// it is still waiting, for a shorter one.
+pub fn answer(message: &[u8]) -> Result<(), Refused> {
+    let (address, length) = (message.as_ptr() as u64, message.len() as u64);
+    call(call::ANSWER, [address, length]).map(drop)
+}
+
+/// How the task that a Restart Writ at `handle` names is doing. Decode the
 /// result with `abi::status`.
 pub fn watch(handle: u64) -> Result<u64, Refused> {
-    abi::result(sys::call(call::WATCH, [handle, 0, 0, 0]))
+    call(call::WATCH, [handle])
 }
 
-/// Restart the task a Restart Writ at `handle` names, handing it `arg` for
-/// its fresh run. The Keep reloads its image and resets it. Refused without
-/// the Writ, or if the target has not ended.
-pub fn restart(handle: u64, arg: u64) -> Result<(), Refused> {
-    abi::result(sys::call(call::RESTART, [handle, arg, 0, 0])).map(|_| ())
+/// Start the task a Restart Writ at `handle` names again, with its memory
+/// as new, and tell it that it has fallen `falls` times. Refused unless it
+/// has ended.
+pub fn restart(handle: u64, falls: u64) -> Result<(), Refused> {
+    call(call::RESTART, [handle, falls]).map(drop)
 }
 
 /// Live-update the task an Update Writ at `handle` names: swap it into its
 /// second (B) image and start it with `arg`. The caller is expected to have
 /// verified the update's Great Seal first. Refused without the Writ.
 pub fn update(handle: u64, arg: u64) -> Result<(), Refused> {
-    abi::result(sys::call(call::UPDATE, [handle, arg, 0, 0])).map(|_| ())
+    call(call::UPDATE, [handle, arg]).map(drop)
 }
 
 /// The hash of the image that the Update Writ at `handle` would swap in, as
 /// the Keep measured it when it loaded it.
 pub fn measure(handle: u64) -> Result<[u8; abi::HASH_LEN], Refused> {
     let mut hash = [0u8; abi::HASH_LEN];
-    abi::result(sys::call(
-        call::MEASURE,
-        [handle, hash.as_mut_ptr() as u64, 0, 0],
-    ))?;
+    call(call::MEASURE, [handle, hash.as_mut_ptr() as u64])?;
     Ok(hash)
 }
 
@@ -146,11 +165,9 @@ pub fn read_seal(handle: u64, out: &mut [u8]) -> Result<usize, Refused> {
     let mut len = 0;
     while len < out.len() {
         let part = &mut out[len..];
-        let room = part.len().min(abi::MAX_READ_SEAL as usize);
-        let copied = abi::result(sys::call(
-            call::READ_SEAL,
-            [handle, len as u64, part.as_mut_ptr() as u64, room as u64],
-        ))?;
+        let room = part.len().min(abi::MAX_READ_SEAL as usize) as u64;
+        let address = part.as_mut_ptr() as u64;
+        let copied = call(call::READ_SEAL, [handle, len as u64, address, room])?;
         if copied == 0 {
             break;
         }
@@ -161,131 +178,37 @@ pub fn read_seal(handle: u64, out: &mut [u8]) -> Result<usize, Refused> {
 
 /// Read one byte from a device register through an I/O Writ.
 pub fn io_in(handle: u64, port: u16) -> Result<u8, Refused> {
-    abi::result(sys::call(call::IO_IN, [handle, u64::from(port), 0, 0])).map(|v| v as u8)
+    call(call::IO_IN, [handle, u64::from(port)]).map(|v| v as u8)
 }
 
 /// Write one byte to a device register through an I/O Writ.
 pub fn io_out(handle: u64, port: u16, value: u8) -> Result<(), Refused> {
-    abi::result(sys::call(
-        call::IO_OUT,
-        [handle, u64::from(port), u64::from(value), 0],
-    ))
-    .map(|_| ())
+    call(call::IO_OUT, [handle, u64::from(port), u64::from(value)]).map(drop)
 }
 
 /// Read `buf.len()/2` 16-bit words from a device data port into `buf`
 /// through an I/O Writ. `buf` must have an even length, at most
 /// `2 * abi::MAX_IO_WORDS` bytes.
 pub fn io_read(handle: u64, port: u16, buf: &mut [u8]) -> Result<(), Refused> {
-    let words = (buf.len() / 2) as u64;
-    abi::result(sys::call(
-        call::IO_READ,
-        [handle, u64::from(port), buf.as_ptr() as u64, words],
-    ))
-    .map(|_| ())
+    let (address, words) = (buf.as_mut_ptr() as u64, (buf.len() / 2) as u64);
+    call(call::IO_READ, [handle, u64::from(port), address, words]).map(drop)
 }
 
 /// Write `buf.len()/2` 16-bit words from `buf` out to a device data port
 /// through an I/O Writ.
 pub fn io_write(handle: u64, port: u16, buf: &[u8]) -> Result<(), Refused> {
-    let words = (buf.len() / 2) as u64;
-    abi::result(sys::call(
-        call::IO_WRITE,
-        [handle, u64::from(port), buf.as_ptr() as u64, words],
-    ))
-    .map(|_| ())
+    let (address, words) = (buf.as_ptr() as u64, (buf.len() / 2) as u64);
+    call(call::IO_WRITE, [handle, u64::from(port), address, words]).map(drop)
 }
 
 /// Fill `buf` with cryptographically-random bytes from the Keep. No Writ
 /// is needed.
 pub fn random(buf: &mut [u8]) -> Result<(), Refused> {
     for chunk in buf.chunks_mut(abi::MAX_RANDOM as usize) {
-        abi::result(sys::call(
-            call::RANDOM,
-            [chunk.as_ptr() as u64, chunk.len() as u64, 0, 0],
-        ))?;
+        let (address, length) = (chunk.as_mut_ptr() as u64, chunk.len() as u64);
+        call(call::RANDOM, [address, length])?;
     }
     Ok(())
-}
-
-/// Bytes carried in one endpoint message (four 64-bit words).
-const BLOB_CHUNK: usize = abi::MSG_WORDS * 8;
-
-/// Send a byte buffer over an endpoint as a run of fixed-size messages.
-/// The receiver calls `recv_blob` with a buffer of the same length, so the
-/// two agree how many messages to expect — Drawbridge's message sizes are
-/// fixed constants, so they always do. The last message is zero-padded;
-/// the receiver ignores the padding. This is the small fragmentation layer
-/// that carries a handshake, larger than one message, over the Keep's
-/// register-sized IPC.
-pub fn send_blob(handle: u64, bytes: &[u8]) -> Result<(), Refused> {
-    for chunk in bytes.chunks(BLOB_CHUNK) {
-        let mut words = [0u64; abi::MSG_WORDS];
-        for (i, word) in words.iter_mut().enumerate() {
-            let start = i * 8;
-            if start < chunk.len() {
-                let end = core::cmp::min(start + 8, chunk.len());
-                let mut buf = [0u8; 8];
-                buf[..end - start].copy_from_slice(&chunk[start..end]);
-                *word = u64::from_le_bytes(buf);
-            }
-        }
-        send(handle, words)?;
-    }
-    Ok(())
-}
-
-/// Receive a byte buffer sent with `send_blob` into `out`, reassembling the
-/// messages. Returns the sender's badge (from the first message).
-pub fn recv_blob(handle: u64, out: &mut [u8]) -> Result<u64, Refused> {
-    let mut badge = 0;
-    for (n, chunk) in out.chunks_mut(BLOB_CHUNK).enumerate() {
-        let (b, words) = recv(handle)?;
-        if n == 0 {
-            badge = b;
-        }
-        for (i, word) in words.iter().enumerate() {
-            let start = i * 8;
-            if start < chunk.len() {
-                let end = core::cmp::min(start + 8, chunk.len());
-                let bytes = word.to_le_bytes();
-                chunk[start..end].copy_from_slice(&bytes[..end - start]);
-            }
-        }
-    }
-    Ok(badge)
-}
-
-/// Fixed identity keys for the Drawbridge-over-IPC demonstration between
-/// `michael` and `check`.
-///
-/// These are NOT secret and NOT random — they are two constant bytes
-/// repeated. Real identities come from per-device entropy and are
-/// exchanged in person by Castling; these exist only so the two built-in
-/// tasks can authenticate each other at boot, to show the handshake runs
-/// over real endpoints. A deployed Rook must never ship a fixed key.
-pub mod demo_identity {
-    /// Michael's demo identity secret.
-    pub const MICHAEL_SECRET: [u8; 32] = [0x4d; 32];
-    /// The check task's demo identity secret.
-    pub const CHECK_SECRET: [u8; 32] = [0x43; 32];
-    /// The Vault's demo identity secret.
-    pub const VAULT_SECRET: [u8; 32] = [0x56; 32];
-
-    /// A fresh ephemeral secret for one handshake, drawn from the Keep's
-    /// CSPRNG. `role` is mixed in only as a fallback, so the two ends still
-    /// differ if the randomness call were ever refused.
-    pub fn ephemeral(role: u8) -> [u8; 32] {
-        let mut secret = [role; 32];
-        let _ = super::random(&mut secret);
-        secret
-    }
-}
-
-/// Make a raw call: for testing how the Keep answers calls it doesn't
-/// know.
-pub fn call_raw(number: u64, args: [u64; 4]) -> Result<u64, Refused> {
-    abi::result(sys::call(number, args))
 }
 
 #[panic_handler]

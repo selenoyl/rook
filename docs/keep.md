@@ -46,7 +46,7 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
     Keep's higher half (so the Keep stays mapped) and has the program's
     segments and a guard-paged stack in the lower half;
   - a program reaches the Keep only through **system calls** (`int 0x80`):
-    eighteen of them, listed in `abi/src/lib.rs`. Every argument is
+    nineteen of them, listed in `abi/src/lib.rs`. Every argument is
     checked; a buffer a task names is confirmed to lie in the task's own
     memory before the Keep reads it, and anything refused comes back as an
     error, never a fault.
@@ -70,31 +70,37 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
   - a task holds a small table of Writs the Keep placed there and names
     one by a handle; it can't forge one or reach anything it has no Writ
     for;
-  - tasks meet at **endpoints**. A task with a send Writ and one with a
-    receive Writ rendezvous, and the Keep hands a short message (four
-    words) from one to the other, stamped with the sender's badge;
-  - a **Task Writ** lets one task watch another's state;
+  - tasks meet at **endpoints**, and talk in questions and answers. One with
+    an **Ask Writ** puts a question and waits; one with a **Listen Writ**
+    hears it, along with a badge that says who is asking, and answers. The
+    Keep copies the bytes, up to 8 KiB each way, straight from one task's
+    memory to the other's;
+  - **no wait lasts for ever unless it asks to.** Every question and every
+    listener says how long it will wait. If the listener ends, or moves on
+    without an answer, the asker hears so at once, and a late answer never
+    lands on the next question;
   - an **I/O Writ** grants a task a range of I/O ports, so a driver can
-    run in ring 3 and reach only its own device. The Keep allocates
-    nothing for any of this — the endpoints and wait queues are set aside
-    at boot;
+    run in ring 3 and reach only its own device;
   - a **Console Writ** lets a task write on the screen. What the screen says
     is what a person trusts, so nobody else can;
-  - **Restart** and **Update Writs** let one task heal or update another.
+  - **Restart** and **Update Writs** let one task watch and heal another, or
+    update it.
+- The Keep allocates nothing for any of this. Who waits for whom is written
+  only in the tasks' own slots, so a task that ends leaves nothing stale
+  behind.
 
 ## Healing
 
 - **Heals a crashed task.** The Keep can reload a fallen task's program
   into its *existing* frames and restart it in place, allocating nothing
   after boot: it re-applies the ELF (re-copying every segment, re-zeroing
-  the stack) and gives the slot a fresh start. A boot test crashes a task,
-  reloads and restarts it, and the next run finds its memory
-  re-initialised — proof the image was reloaded, not merely re-entered.
-  The supervisor drives this through a capability: a **Restart Writ** lets
-  Michael, from ring 3, heal a specific fallen angel and no other; a boot
-  test crashes an angel, has Michael restart it, and watches it recover.
-  In the console boot he guards the shell the same way: type `crash` and
-  watch. **Raphael** swaps a task into a new image by the same means; see
+  the stack) and gives the slot a fresh start. The supervisor drives this
+  through a capability: a **Restart Writ** lets Michael, from ring 3, heal a
+  specific fallen angel and no other. A boot test has an angel scribble on
+  its memory and crash; Michael starts it again, and it finds its memory as
+  new — proof the image was reloaded, not merely re-entered. He guards the
+  shell the same way: type `crash` and watch. **Raphael** swaps a task into a
+  new image by the same means; see
   [Services](services.md#raphael-sealed-updates).
 
 ## The screen

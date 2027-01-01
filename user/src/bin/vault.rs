@@ -1,39 +1,29 @@
 //! The Vault: Rook's storage service, a ring-3 task that owns the disk.
 //!
 //! It holds an I/O Writ for the ATA bus and nothing else of the hardware,
-//! drives the disk through the capability-gated I/O system calls, and
-//! reads the Vault filesystem off it. Then it serves files to other tasks
-//! over an endpoint: a client sends a name, the Vault answers with the
-//! file's length and bytes. This is Rook's model — a device driver and a
-//! filesystem as an ordinary user task, reached only through Writs.
+//! drives the disk through it, and reads the Vault filesystem off it. Then
+//! it serves files to whoever holds a Writ to ask it. This is Rook's model:
+//! a device driver and a filesystem as an ordinary user task.
 //!
 //! The Keep seeds its capability table at boot:
 //!   handle 0  the ATA bus (an I/O Writ)
-//!   handle 1  receive file requests
-//!   handle 2  send replies
+//!   handle 1  listen for requests
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
-use drawbridge::{Identity, MSG1_LEN, MSG3_LEN, Responder, ResponderDone, Session};
+use user::FOREVER;
 use user::ata::Ata;
-use user::demo_identity::{CHECK_SECRET, VAULT_SECRET, ephemeral};
 use vault::{NAME_LEN, Vault};
 
 const DISK: u64 = 0;
-const REQUEST: u64 = 1;
-const REPLY: u64 = 2;
+const ASKED: u64 = 1;
 
-/// The sealed reply: status byte, length byte, then up to this many bytes
-/// of file. 64 total keeps it to two IPC messages plus a tag.
-const REPLY_BODY: usize = 64;
-const REPLY_DATA: usize = REPLY_BODY - 2;
-
-/// The sealed request: an op byte, a 16-byte name, a length byte, then up
-/// to `REQ_DATA` bytes of file content (for a write).
-const REQ_BODY: usize = 64;
-const REQ_DATA: usize = REQ_BODY - 2 - NAME_LEN;
+/// A question is an op byte, a name padded with zeros, and for a write the
+/// file. An answer is a byte, 0 if it went well, and for a read the file.
+const HEADER: usize = 1 + NAME_LEN;
+const MAX_FILE: usize = 4096;
 const OP_READ: u8 = 0;
 const OP_WRITE: u8 = 1;
 const OP_DELETE: u8 = 2;
@@ -99,97 +89,33 @@ fn disk_self_test(ata: &mut Ata) {
     });
 }
 
-/// Open a Drawbridge session with the client, then answer sealed file
-/// requests over it: every request and reply is encrypted and
-/// authenticated end to end, so even the bytes on the endpoints are
-/// confidential. A request is a sealed `(op, name, data)`; a reply is a
-/// sealed `(status, length, data)`. The ops are read, write and delete, so
-/// the store is read-write over the channel.
+/// Answer requests for files, for good.
 fn serve(mut fs: Option<Vault<Ata>>) -> ! {
-    let me = Identity::from_secret(&VAULT_SECRET);
-    let client = Identity::from_secret(&CHECK_SECRET).public();
-    let mut session = match handshake(&me, client) {
-        Some(session) => {
-            let _ = user::log("drawbridge: secure channel open with the client");
-            session
-        }
-        None => {
-            let _ = user::log("drawbridge: could not open a channel with the client");
-            idle();
-        }
-    };
-
+    let mut room = [0u8; HEADER + MAX_FILE];
     loop {
-        let mut framed = [0u8; REQ_BODY + 16];
-        if user::recv_blob(REQUEST, &mut framed).is_err() {
+        let Ok((_, len)) = user::listen(ASKED, &mut room, FOREVER) else {
+            let _ = user::sleep(user::TICKS_PER_SECOND);
             continue;
-        }
-        let mut req = [0u8; REQ_BODY];
-        let mut tag = [0u8; 16];
-        req.copy_from_slice(&framed[..REQ_BODY]);
-        tag.copy_from_slice(&framed[REQ_BODY..]);
-        if session.open(&mut req, &tag).is_err() {
-            continue;
-        }
-
-        // Parse (op, name, data) out of the sealed request.
-        let op = req[0];
-        let name_len = req[1..1 + NAME_LEN]
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(NAME_LEN);
-        let name = &req[1..1 + name_len];
-        let data_len = core::cmp::min(req[1 + NAME_LEN] as usize, REQ_DATA);
-        let data = &req[2 + NAME_LEN..2 + NAME_LEN + data_len];
-
-        let mut reply = [0u8; REPLY_BODY];
-        match (op, fs.as_mut()) {
-            (OP_READ, Some(v)) => {
-                let mut body = [0u8; REPLY_DATA];
-                match v.read(name, &mut body) {
-                    Ok(len) if len <= REPLY_DATA => {
-                        reply[0] = 0;
-                        reply[1] = len as u8;
-                        reply[2..2 + len].copy_from_slice(&body[..len]);
-                    }
-                    _ => reply[0] = 1,
-                }
-            }
-            (OP_WRITE, Some(v)) => reply[0] = u8::from(v.write(name, data).is_err()),
-            (OP_DELETE, Some(v)) => reply[0] = u8::from(v.delete(name).is_err()),
-            _ => reply[0] = 1,
-        }
-        let Ok(rtag) = session.seal(&mut reply) else {
-            idle();
         };
-        let mut out = [0u8; REPLY_BODY + 16];
-        out[..REPLY_BODY].copy_from_slice(&reply);
-        out[REPLY_BODY..].copy_from_slice(&rtag);
-        let _ = user::send_blob(REPLY, &out);
-    }
-}
-
-/// Act as the Drawbridge responder for the client's handshake, pinning its
-/// identity.
-fn handshake(me: &Identity, client: [u8; drawbridge::ID_LEN]) -> Option<Session> {
-    let mut msg1 = [0u8; MSG1_LEN];
-    user::recv_blob(REQUEST, &mut msg1).ok()?;
-    let (responder, msg2) = Responder::respond(me, &ephemeral(b'V'), &msg1).ok()?;
-    user::send_blob(REPLY, &msg2).ok()?;
-    let mut msg3 = [0u8; MSG3_LEN];
-    user::recv_blob(REQUEST, &mut msg3).ok()?;
-    let ResponderDone {
-        session,
-        peer_identity,
-        ..
-    } = responder.finish(&msg3).ok()?;
-    (peer_identity == client).then_some(session)
-}
-
-/// Nothing more to serve: sleep forever.
-fn idle() -> ! {
-    loop {
-        let _ = user::sleep(1000);
+        let mut answer = [0u8; 1 + MAX_FILE];
+        answer[0] = 1;
+        let mut answer_len = 1;
+        if let (Some(fs), true) = (fs.as_mut(), len >= HEADER) {
+            let name = &room[1..HEADER];
+            let end = name.iter().position(|&b| b == 0).unwrap_or(NAME_LEN);
+            let name = &name[..end];
+            let done = match room[0] {
+                OP_READ => fs.read(name, &mut answer[1..]).ok(),
+                OP_WRITE => fs.write(name, &room[HEADER..len]).ok().map(|()| 0),
+                OP_DELETE => fs.delete(name).ok().map(|()| 0),
+                _ => None,
+            };
+            if let Some(read) = done.filter(|&read| read <= MAX_FILE) {
+                answer[0] = 0;
+                answer_len += read;
+            }
+        }
+        let _ = user::answer(&answer[..answer_len]);
     }
 }
 

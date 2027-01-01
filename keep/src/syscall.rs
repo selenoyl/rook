@@ -14,9 +14,10 @@ use crate::arch;
 use crate::arch::cpu;
 use crate::arch::paging::AddressSpace;
 use crate::arch::task::{Context, SyscallFrame};
-use crate::sched;
+use crate::sched::{self, Span};
 use abi::{
-    Error, HASH_LEN, MAX_IO_WORDS, MAX_LOG, MAX_PRINT, MAX_RANDOM, MAX_READ_SEAL, MAX_SLEEP, call,
+    Error, HASH_LEN, MAX_IO_WORDS, MAX_LOG, MAX_MESSAGE, MAX_PRINT, MAX_RANDOM, MAX_READ_SEAL,
+    MAX_SLEEP, call,
 };
 
 /// Handle one system call and return the task to run next: the caller
@@ -48,9 +49,36 @@ pub fn handle(frame: SyscallFrame) -> Context {
             }
         },
         call::EXIT => sched::exit_current(args[0], frame.context()),
-        call::SEND => sched::send(args[0], frame.context()),
-        call::RECV => sched::recv(args[0], frame.context()),
-        call::WATCH => sched::watch(args[0], frame.context()),
+        call::ASK => {
+            let [handle, question, length, room, size, patience] = args;
+            match (message(question, length), message_room(room, size)) {
+                (Ok(question), Ok(room)) => {
+                    sched::ask(handle, question, room, patience, frame.context())
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    frame.set_result(e.to_raw());
+                    frame.context()
+                }
+            }
+        }
+        call::LISTEN => match message_room(args[1], args[2]) {
+            Ok(room) => sched::listen(args[0], room, args[3], frame.context()),
+            Err(e) => {
+                frame.set_result(e.to_raw());
+                frame.context()
+            }
+        },
+        call::ANSWER => {
+            frame.set_result(match message(args[0], args[1]) {
+                Ok(message) => sched::answer(message),
+                Err(e) => e.to_raw(),
+            });
+            frame.context()
+        }
+        call::WATCH => {
+            frame.set_result(sched::watch(args[0]));
+            frame.context()
+        }
         call::IO_IN => {
             frame.set_result(io_in(args[0], args[1]));
             frame.context()
@@ -123,6 +151,28 @@ fn log(address: u64, length: u64) -> u64 {
     let name = sched::running_task().map_or("task", |(_, name)| name);
     kprintln!("[{name}] {text}");
     0
+}
+
+/// The message a task names, if it isn't too long and is the task's own
+/// memory.
+fn message(address: u64, length: u64) -> Result<Span, Error> {
+    if length > MAX_MESSAGE {
+        return Err(Error::TooLong);
+    }
+    if !AddressSpace::current().user_range_ok(address, length) {
+        return Err(Error::BadAddress);
+    }
+    Ok(Span { address, length })
+}
+
+/// The room a task has for a message: its own memory, and writable. It may
+/// have more than a message can fill.
+fn message_room(address: u64, size: u64) -> Result<Span, Error> {
+    let length = size.min(MAX_MESSAGE);
+    if !AddressSpace::current().user_range_writable(address, length) {
+        return Err(Error::BadAddress);
+    }
+    Ok(Span { address, length })
 }
 
 /// PRINT: write the task's text to the VGA console at the cursor, if it
@@ -259,24 +309,22 @@ fn random(address: u64, length: u64) -> u64 {
     0
 }
 
-/// RESTART: heal the task a Restart Writ at `handle` names. The Keep
-/// reloads its image into the frames it already holds — allocating nothing
-/// — and gives it a fresh start with `arg`. Refused unless the caller holds
-/// the Writ and the target has actually ended, so a live task cannot be
-/// reset out from under itself.
-fn restart(handle: u64, arg: u64) -> u64 {
-    let Some((slot, entry, stack_top, space_root, image)) = sched::restart_recipe(handle) else {
+/// RESTART: start the task a Restart Writ at `handle` names again. The Keep
+/// reloads its image into the frames it already holds, allocating nothing,
+/// and tells it how often it has fallen. Refused without the Writ, or if
+/// the task has not ended: a live one can't be reset out from under itself.
+fn restart(handle: u64, falls: u64) -> u64 {
+    let Some(task) = sched::restart_recipe(handle) else {
         return Error::BadCapability.to_raw();
     };
-    if sched::outcome(slot).is_none() {
-        // Still alive (or no such task): refuse rather than disturb it.
+    if sched::outcome(task.slot).is_none() {
         return Error::BadArgument.to_raw();
     }
-    let space = AddressSpace::from_root(space_root);
-    if crate::user::reload(&space, image).is_err() {
-        return Error::BadArgument.to_raw();
-    }
-    if sched::restart(slot, entry, stack_top, arg) {
+    let space = AddressSpace::from_root(task.space_root);
+    let arg = abi::arg::new(task.role, falls);
+    if crate::user::reload(&space, task.image).is_ok()
+        && sched::restart(task.slot, task.entry, task.stack_top, arg)
+    {
         0
     } else {
         Error::BadArgument.to_raw()
