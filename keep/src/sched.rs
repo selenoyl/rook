@@ -16,6 +16,9 @@
 //! is done. It runs only when no other task is ready, and never sleeps
 //! or exits.
 //!
+//! A user task gets its slot at boot and keeps it. What it runs there may
+//! change: `garrison` loads that, and starts it here.
+//!
 //! Messages live here too, since they are mostly waiting. A task asks at an
 //! endpoint and waits for the answer; another listens there. An endpoint is
 //! only a number: who waits for whom is written in the tasks' own states
@@ -27,10 +30,10 @@
 use crate::arch::layout::{TASK_SLOTS, stack_top};
 use crate::arch::paging::AddressSpace;
 use crate::arch::sync::Exclusive;
-use crate::arch::task::Context;
+use crate::arch::task::{self, Context};
 use crate::arch::{cpu, gdt, paging};
 use crate::user::Program;
-use abi::Error;
+use abi::{Error, status};
 
 pub const MAX_TASKS: usize = TASK_SLOTS;
 const IDLE: usize = 0;
@@ -39,6 +42,8 @@ pub const CAPS_PER_TASK: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
+    /// Has a slot, but hasn't started.
+    Held,
     Ready,
     Running,
     /// Waiting for its deadline and nothing else.
@@ -70,50 +75,21 @@ pub enum Writ {
     Ask { endpoint: usize, badge: u64 },
     /// The right to listen at an endpoint, and answer what it hears.
     Listen { endpoint: usize },
-    /// The right to watch task `slot`, and to start it again once it has
-    /// ended: the supervisor's authority to heal a fallen angel. The Writ
-    /// also carries what the Keep needs to reload it; only the Keep ever
-    /// reads that, as the holder passes the Writ by handle, not by value.
-    Restart(RestartRecipe),
-    /// The right to live-update task `slot`: swap it into `space_root`, a
-    /// second image of its program built and loaded at boot (the A/B "B"
-    /// slot). Like a Restart Writ it carries the recipe — the new entry and
-    /// stack — and only the Keep reads these fields. Raphael holds one. He
-    /// may ask the Keep through it for the hash of the image it would swap
-    /// in and for the seal that came with that image, and applies it once
-    /// the seal verifies for that hash.
-    Update(UpdateRecipe),
+    /// The right to watch task `slot`, and to start it while it isn't
+    /// running: the supervisor's authority to heal a fallen angel.
+    Restart { slot: usize },
+    /// The same, and to decide which image the task runs: Raphael's. He holds
+    /// it for the programs he updates, and it is up to him, not the Keep, to
+    /// use it only for what the Round Table sealed.
+    Update { slot: usize },
+    /// The right to read a file that came with the boot image.
+    File(&'static [u8]),
     /// The right to drive a device: I/O ports `[base, base + count)`. The
     /// Keep's microkernel keeps drivers in ring 3, so a driver task holds
     /// one of these for exactly its device's registers and nothing else.
     Io { base: u16, count: u16 },
     /// The right to write on the screen's text console.
     Console,
-}
-
-/// What a Restart Writ carries.
-#[derive(Clone, Copy)]
-pub struct RestartRecipe {
-    pub slot: usize,
-    /// The role the task was first started in.
-    pub role: u64,
-    pub entry: u64,
-    pub stack_top: u64,
-    pub space_root: u64,
-    pub image: &'static [u8],
-}
-
-/// What an Update Writ carries.
-#[derive(Clone, Copy)]
-pub struct UpdateRecipe {
-    pub slot: usize,
-    pub space_root: u64,
-    pub entry: u64,
-    pub stack_top: u64,
-    /// The hash of the image that was loaded into `space_root`.
-    pub image_hash: [u8; abi::HASH_LEN],
-    /// The Great Seal the image came with: untrusted until verified.
-    pub seal: &'static [u8],
 }
 
 /// Bytes in a task's own memory: a message, or room for one. Checked when
@@ -144,11 +120,27 @@ struct Task {
     wait: Wait,
     /// How it ended, once it has.
     outcome: Option<Outcome>,
+    /// The release it checked in as, or 0 if it hasn't.
+    checked_in: u64,
     /// Timer ticks that found this task running.
     ticks: u64,
 }
 
 impl Task {
+    const fn new(name: &'static str, state: State, space_root: u64) -> Task {
+        Task {
+            name,
+            state,
+            space_root,
+            context: None,
+            caps: [None; CAPS_PER_TASK],
+            wait: Wait::NONE,
+            outcome: None,
+            checked_in: 0,
+            ticks: 0,
+        }
+    }
+
     /// End its wait: the call it is waiting in returns `result`.
     fn wake(&mut self, result: u64) {
         if let Some(context) = self.context.as_ref() {
@@ -199,16 +191,7 @@ static SCHEDULER: Exclusive<Scheduler> = Exclusive::new(Scheduler::new());
 impl Scheduler {
     const fn new() -> Scheduler {
         let mut tasks = [const { None }; MAX_TASKS];
-        tasks[IDLE] = Some(Task {
-            name: "idle",
-            state: State::Running,
-            space_root: 0,
-            context: None,
-            caps: [None; CAPS_PER_TASK],
-            wait: Wait::NONE,
-            outcome: None,
-            ticks: 0,
-        });
+        tasks[IDLE] = Some(Task::new("idle", State::Running, 0));
         Scheduler {
             tasks,
             current: IDLE,
@@ -223,9 +206,10 @@ impl Scheduler {
     }
 
     /// A Writ the task in `slot` holds at `handle`, if any.
-    fn cap(&mut self, slot: usize, handle: u64) -> Option<Writ> {
+    fn cap(&self, slot: usize, handle: u64) -> Option<Writ> {
         let handle = usize::try_from(handle).ok()?;
-        self.task(slot)?.caps.get(handle).copied().flatten()
+        let task = self.tasks.get(slot)?.as_ref()?;
+        task.caps.get(handle).copied().flatten()
     }
 
     /// Of the tasks in `state`, the one that has waited longest.
@@ -263,7 +247,7 @@ impl Scheduler {
         let now = self.now;
         for task in self.tasks.iter_mut().flatten() {
             let result = match task.state {
-                State::Ready | State::Running | State::Exited => continue,
+                State::Held | State::Ready | State::Running | State::Exited => continue,
                 _ if task.wait.deadline > now => continue,
                 State::Sleeping => 0,
                 State::Asking(_) | State::AwaitingAnswer(_) | State::Listening(_) => {
@@ -450,21 +434,25 @@ impl Scheduler {
         }
     }
 
-    /// The status of the task that a Restart Writ at `handle` names.
-    fn watch(&mut self, handle: u64) -> u64 {
-        let Some(Writ::Restart(recipe)) = self.cap(self.current, handle) else {
-            return Error::BadCapability.to_raw();
-        };
-        match self.task(recipe.slot) {
-            Some(task) => match (task.state, task.outcome) {
-                (State::Exited, Some(Outcome::Exited(code))) => {
-                    abi::status::encode(abi::status::EXITED, code)
-                }
-                (State::Exited, _) => abi::status::encode(abi::status::FAULTED, 0),
-                _ => abi::status::ALIVE,
-            },
-            None => abi::status::encode(abi::status::EXITED, 0),
+    /// The task that a Restart or Update Writ of the running one, at
+    /// `handle`, names.
+    fn watched(&self, handle: u64) -> Option<usize> {
+        match self.cap(self.current, handle)? {
+            Writ::Restart { slot } | Writ::Update { slot } => Some(slot),
+            _ => None,
         }
+    }
+
+    /// The status of the task in `slot`, as WATCH returns it.
+    fn status(&self, slot: usize) -> u64 {
+        let task = self.tasks.get(slot).and_then(Option::as_ref);
+        let (kind, detail) = match task.map(|task| (task.state, task.outcome)) {
+            None | Some((State::Held, _)) => (status::HELD, 0),
+            Some((_, Some(Outcome::Exited(code)))) => (status::EXITED, code),
+            Some((_, Some(Outcome::Faulted))) => (status::FAULTED, 0),
+            Some((_, None)) => (status::ALIVE, task.map_or(0, |task| task.checked_in)),
+        };
+        status::encode(kind, detail)
     }
 }
 
@@ -487,82 +475,56 @@ pub fn spawn(name: &'static str, entry: extern "C" fn(u64) -> !, arg: u64) -> Op
             let root = s.task(IDLE)?.space_root;
             let slot = s.tasks.iter().position(Option::is_none)?;
             let context = Context::new_kernel(slot, entry, arg)?;
-            place(s, slot, name, root, context, &[]);
+            let task = Task::new(name, State::Ready, root);
+            *s.tasks.get_mut(slot)? = Some(Task {
+                context: Some(context),
+                ..task
+            });
             Some(slot)
         })
         .flatten()
 }
 
-/// Start a user task from a loaded `program`, passing it `arg` and seeding
-/// its capability table with `caps`. Returns its slot, or None if every
-/// slot is taken.
-pub fn spawn_user(name: &'static str, program: &Program, arg: u64, caps: &[Writ]) -> Option<usize> {
+/// Give a user task a slot, and the Writs in `caps`. It doesn't start yet.
+/// Returns the slot, or None if every slot is taken.
+pub fn post(name: &'static str, caps: &[Writ]) -> Option<usize> {
     SCHEDULER
         .with(|s| {
             let slot = s.tasks.iter().position(Option::is_none)?;
-            let context = Context::new_user(slot, program.entry, program.stack_top, arg)?;
-            place(s, slot, name, program.space.root(), context, caps);
+            if !task::claim(slot) {
+                return None;
+            }
+            let mut task = Task::new(name, State::Held, 0);
+            for (cell, writ) in task.caps.iter_mut().zip(caps) {
+                *cell = Some(*writ);
+            }
+            *s.tasks.get_mut(slot)? = Some(task);
             Some(slot)
         })
         .flatten()
 }
 
-/// Restart the user task in `slot`: give it a fresh run of its program at
-/// `entry` with a new stack and `arg`, while keeping its existing address
-/// space (whose memory the caller has already reloaded) *and* the Writs it
-/// held — a healed task resumes its role with the same authority, so a
-/// restarted driver keeps its I/O Writ. Returns false if the slot is empty.
-/// The task must not be running, and its memory must be reloaded first, or
-/// it resumes in whatever state the crash left behind.
-pub fn restart(slot: usize, entry: u64, stack_top: u64, arg: u64) -> bool {
+/// Start the user task in `slot` from the beginning, in a program just loaded
+/// for it, whatever it was doing. It keeps its name and its Writs. Returns
+/// false if that is the running task, or there is none there.
+pub fn begin(slot: usize, program: &Program, arg: u64) -> bool {
     SCHEDULER
         .with(|s| {
-            let root = s.task(slot)?.space_root;
-            reset_task(s, slot, root, entry, stack_top, arg)
+            if slot == s.current {
+                return None;
+            }
+            let (name, caps) = s.task(slot).map(|task| (task.name, task.caps))?;
+            let context = Context::new_user(slot, program.entry, program.stack_top, arg)?;
+            s.leave_unanswered(slot);
+            *s.task(slot)? = Task {
+                context: Some(context),
+                caps,
+                ..Task::new(name, State::Ready, program.space.root())
+            };
+            Some(())
         })
         .flatten()
         .is_some()
-}
-
-/// Re-image the task in `slot`: switch it to a different address space —
-/// `space_root`, another image of the program already built and loaded at
-/// boot — and start it afresh at `entry` on a new stack with `arg`, keeping
-/// its Writs. This is the A/B swap behind a live update: the old image's
-/// space is left intact, so the task could be switched back to it. The task
-/// must not be running (it may be ready, sleeping, blocked or ended).
-pub fn reimage(slot: usize, space_root: u64, entry: u64, stack_top: u64, arg: u64) -> bool {
-    SCHEDULER
-        .with(|s| reset_task(s, slot, space_root, entry, stack_top, arg))
-        .flatten()
-        .is_some()
-}
-
-/// Reset task `slot` to a fresh start at `entry` in the address space
-/// `root`, on a new stack with `arg`, keeping the name and Writs it had. A
-/// restart keeps its own space; an A/B update points it at another. The
-/// caller holds the scheduler lock.
-fn reset_task(
-    s: &mut Scheduler,
-    slot: usize,
-    root: u64,
-    entry: u64,
-    stack_top: u64,
-    arg: u64,
-) -> Option<()> {
-    let context = Context::reenter_user(slot, entry, stack_top, arg)?;
-    s.leave_unanswered(slot);
-    let task = s.task(slot)?;
-    *task = Task {
-        name: task.name,
-        state: State::Ready,
-        space_root: root,
-        context: Some(context),
-        caps: task.caps, // keep the authority the task already held
-        wait: Wait::NONE,
-        outcome: None,
-        ticks: 0,
-    };
-    Some(())
 }
 
 /// Place a Writ in task `slot`'s capability table at `handle`. The Keep
@@ -575,32 +537,6 @@ pub fn grant(slot: usize, handle: usize, writ: Writ) {
             *cell = Some(writ);
         }
     });
-}
-
-fn place(
-    s: &mut Scheduler,
-    slot: usize,
-    name: &'static str,
-    root: u64,
-    context: Context,
-    caps: &[Writ],
-) {
-    let mut table = [None; CAPS_PER_TASK];
-    for (cell, writ) in table.iter_mut().zip(caps) {
-        *cell = Some(*writ);
-    }
-    if let Some(task) = s.tasks.get_mut(slot) {
-        *task = Some(Task {
-            name,
-            state: State::Ready,
-            space_root: root,
-            context: Some(context),
-            caps: table,
-            wait: Wait::NONE,
-            outcome: None,
-            ticks: 0,
-        });
-    }
 }
 
 /// The timer interrupted the running task. Returns the task to resume.
@@ -638,12 +574,27 @@ pub fn answer(message: Span) -> u64 {
     }
 }
 
-/// The status of a task the running one may watch: the result of its call.
-pub fn watch(handle: u64) -> u64 {
-    match SCHEDULER.with(|s| s.watch(handle)) {
-        Some(result) => result,
+/// The task that a Restart or Update Writ of the running one, at `handle`,
+/// names.
+pub fn watched(handle: u64) -> Option<usize> {
+    SCHEDULER.with(|s| s.watched(handle)).flatten()
+}
+
+/// The status of the task in `slot`, as WATCH returns it.
+pub fn status(slot: usize) -> u64 {
+    match SCHEDULER.with(|s| s.status(slot)) {
+        Some(status) => status,
         None => crate::fail_closed(),
     }
+}
+
+/// The running task says it is up, as `release`.
+pub fn check_in(release: u64) {
+    SCHEDULER.with(|s| {
+        if let Some(task) = s.task(s.current) {
+            task.checked_in = release;
+        }
+    });
 }
 
 /// Whether the running task holds an I/O Writ at `handle` whose port range
@@ -661,24 +612,21 @@ pub fn io_allows(handle: u64, port: u16) -> bool {
         .unwrap_or(false)
 }
 
-/// What the Keep needs to restart the task that a Restart Writ the running
-/// task holds at `handle` names. None if there is no such Writ there.
-pub fn restart_recipe(handle: u64) -> Option<RestartRecipe> {
+/// The task that an Update Writ of the running one, at `handle`, names.
+pub fn updated(handle: u64) -> Option<usize> {
     SCHEDULER
         .with(|s| match s.cap(s.current, handle) {
-            Some(Writ::Restart(recipe)) => Some(recipe),
+            Some(Writ::Update { slot }) => Some(slot),
             _ => None,
         })
         .flatten()
 }
 
-/// The A/B recipe named by an Update Writ the running task holds at
-/// `handle`. None if the handle holds no Update Writ, so the syscall can
-/// refuse.
-pub fn update_recipe(handle: u64) -> Option<UpdateRecipe> {
+/// The file that a File Writ of the running task, at `handle`, names.
+pub fn file(handle: u64) -> Option<&'static [u8]> {
     SCHEDULER
         .with(|s| match s.cap(s.current, handle) {
-            Some(Writ::Update(recipe)) => Some(recipe),
+            Some(Writ::File(file)) => Some(file),
             _ => None,
         })
         .flatten()
@@ -689,12 +637,6 @@ pub fn console_allows(handle: u64) -> bool {
     SCHEDULER
         .with(|s| matches!(s.cap(s.current, handle), Some(Writ::Console)))
         .unwrap_or(false)
-}
-
-/// Whether `slot` is the task now running — used to refuse an operation a
-/// task would aim at itself.
-pub fn is_current(slot: usize) -> bool {
-    SCHEDULER.with(|s| s.current == slot).unwrap_or(false)
 }
 
 /// End the running user task, which faulted, and run the next task. The
@@ -759,18 +701,16 @@ pub fn now() -> u64 {
     SCHEDULER.with(|s| s.now).unwrap_or(0)
 }
 
-/// How a task ended, or None if it is still alive or has no slot.
+/// How a task ended, or None if it hasn't.
 pub fn outcome(slot: usize) -> Option<Outcome> {
     SCHEDULER
         .with(|s| s.task(slot).and_then(|t| t.outcome))
         .flatten()
 }
 
-/// Whether the task in `slot` is alive (started and not yet ended).
+/// Whether the task in `slot` is alive: started, and not ended.
 pub fn is_alive(slot: usize) -> bool {
-    SCHEDULER
-        .with(|s| matches!(s.task(slot).map(|t| t.state), Some(state) if state != State::Exited))
-        .unwrap_or(false)
+    status::kind(status(slot)) == status::ALIVE
 }
 
 /// The running task's slot and name, unless it is the idle task (which is

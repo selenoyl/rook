@@ -23,6 +23,7 @@ CRATES = [
     "net/src",
     "crypto/src",
     "drawbridge/src",
+    "remedy/src",
     "seal/src",
     "signet/src",
     "vault/src",

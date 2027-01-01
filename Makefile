@@ -13,21 +13,23 @@ IMAGE    := build/keep.bin
 DISK     := build/disk.img
 TEST_DISK := build/test.img
 MKVAULT  := cargo run --quiet --release -p vault --example mkvault --target $(HOST) --
+SEAL     := cargo run --quiet --release -p seal --example great_seal --target $(HOST) --
 ISO      := build/rook.iso
 QEMU     := qemu-system-x86_64 -cpu max -m 128M -no-reboot
 DRIVE    := -drive file=$(DISK),format=raw,if=ide
 NET      := -netdev user,id=n0 -device ne2k_isa,netdev=n0
 
-.PHONY: all build user run test boot-test net-test shell-test text-test iso-test check screen iso run-iso disk clean FORCE
+# What the tests update to: a release that is yet to come.
+NEXT     := 99.0.0
+UPDATES  := build/updates
+
+.PHONY: all build user updates run test boot-test net-test shell-test text-test iso-test check screen iso run-iso disk clean FORCE
 
 all: build
 
-# The user programs are built first: the Keep embeds their ELF images. Then
-# the development Round Table seals the ward's new version, for Raphael.
+# The user programs are built first: the Keep embeds their ELF images.
 user:
 	cargo build --release -p user
-	cargo run --quiet --release -p seal --example great_seal --target $(HOST) -- \
-		$(USER_DIR)/ward $(USER_DIR)/ward.seal
 
 # The boot image is a flat binary of the ELF file, starting at 1 MiB; its
 # Multiboot header says where everything goes. The ELF file keeps the
@@ -51,6 +53,14 @@ $(TEST_DISK): FORCE
 	mkdir -p build
 	$(MKVAULT) $(TEST_DISK)
 
+# Updates for the tests, sealed by the development Round Table: the shell as
+# a later release, and a program that starts and then does nothing.
+updates: user
+	mkdir -p $(UPDATES)
+	ROOK_RELEASE=$(NEXT) CARGO_TARGET_DIR=target/next cargo build --release -p user --bin shell
+	$(SEAL) shell $(NEXT) target/next/x86_64-unknown-none/release/shell $(UPDATES)/shell
+	$(SEAL) shell $(NEXT) $(USER_DIR)/ward $(UPDATES)/silent
+
 run: build $(DISK)
 	$(QEMU) -kernel $(IMAGE) $(DRIVE) $(NET) -serial stdio
 
@@ -58,11 +68,11 @@ check:
 	cargo fmt --check
 	cargo clippy --release -- -D warnings
 	cargo clippy --release -p seal -p vault --examples --target $(HOST) -- -D warnings
-	cargo test -p courier -p crypto -p drawbridge -p net -p seal -p signet -p vault --target $(HOST)
+	cargo test -p abi -p courier -p crypto -p drawbridge -p net -p remedy -p seal -p signet -p vault --target $(HOST)
 	python3 tools/check.py
 
 # The QEMU suites don't depend on each other, so they run together.
-test: build check $(TEST_DISK)
+test: build check updates $(TEST_DISK)
 	$(MAKE) --no-print-directory -j4 --output-sync=target boot-test net-test shell-test text-test
 
 boot-test:
@@ -78,7 +88,7 @@ text-test:
 	python3 tests/shell_test.py $(IMAGE) --text
 
 # The same through the BIOS and GRUB; needs what `make iso` needs.
-iso-test: $(ISO)
+iso-test: $(ISO) updates
 	python3 tests/shell_test.py $(ISO)
 
 screen: build $(TEST_DISK)

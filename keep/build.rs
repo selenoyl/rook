@@ -11,9 +11,6 @@ use std::path::{Path, PathBuf};
 const PROGRAMS: [&str; 7] = [
     "michael", "check", "vault", "gabriel", "raphael", "ward", "shell",
 ];
-/// The Great Seal over the ward's new version, which the Makefile has the
-/// Round Table make (see seal/examples/great_seal.rs).
-const WARD_SEAL: &str = "ward.seal";
 
 fn main() {
     let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") else {
@@ -27,14 +24,12 @@ fn main() {
     };
     let user_dir = user_dir(&manifest);
     println!("cargo:rerun-if-env-changed=ROOK_USER_DIR");
-    let programs = PROGRAMS.map(|name| (name.to_string(), format!("{name}.elf")));
-    let seal = (WARD_SEAL.to_string(), WARD_SEAL.to_string());
-    for (name, embedded) in programs.into_iter().chain([seal]) {
+    for name in PROGRAMS {
         let from = user_dir.join(name);
         if !from.is_file() {
             panic!("{from:?} is missing; build the user programs first (run `make`)");
         }
-        std::fs::copy(&from, out.join(embedded))
+        std::fs::copy(&from, out.join(format!("{name}.elf")))
             .unwrap_or_else(|e| panic!("copying {from:?}: {e}"));
         println!("cargo:rerun-if-changed={}", from.display());
     }

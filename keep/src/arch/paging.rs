@@ -36,7 +36,8 @@ pub fn phys_to_virt(phys: u64) -> u64 {
     phys.wrapping_add(ACCESS_OFFSET.load(Ordering::Relaxed))
 }
 
-/// Something that hands out unused 4 KiB frames (physical addresses).
+/// Something that hands out 4 KiB frames (physical addresses) that nothing
+/// uses. They are written to as they are.
 pub trait FrameSource {
     fn frame(&mut self) -> Option<u64>;
 }
@@ -181,10 +182,10 @@ impl AddressSpace {
         let frame = zeroed_frame(frames)?;
         let dst = phys_to_virt(frame) as *mut u8;
         for (i, &byte) in data.iter().enumerate() {
-            // SAFETY: `frame` is a fresh frame from the allocator, owned
-            // by this mapping and reachable through the window; `i` is
-            // less than `data.len()`, which is at most a page, so the
-            // write stays inside the frame.
+            // SAFETY: `frame` came from `frames`, so nothing else uses it,
+            // and it is reachable through the window; `i` is less than
+            // `data.len()`, which is at most a page, so the write stays
+            // inside the frame.
             unsafe { dst.add(i).write_volatile(byte) };
         }
         self.map_page(virt, frame, flags, frames)
@@ -216,8 +217,8 @@ impl AddressSpace {
     }
 
     /// A view of an address space over its existing top-level table, to
-    /// reach a task's memory (for a reload) without holding its `Program`.
-    /// It owns nothing: the tables belong to whatever built them.
+    /// reach a task's memory. It owns nothing: the tables belong to whatever
+    /// built them.
     pub fn from_root(root: u64) -> AddressSpace {
         AddressSpace { root }
     }
@@ -286,29 +287,6 @@ impl AddressSpace {
             write(root, i, read(kernel.root, i));
         }
         Ok(AddressSpace { root })
-    }
-
-    /// Rewrite the page already mapped at `virt`: its first bytes set to
-    /// `data`, the rest of the page zeroed. Unlike `map_filled` it allocates
-    /// nothing — it reuses the frame already there — so a program can be
-    /// reloaded into its existing address space after the allocator is
-    /// sealed. `virt` must be page-aligned and already mapped, and `data` no
-    /// longer than a page. The page must be quiescent: its task not running.
-    pub fn fill_mapped(&self, virt: u64, data: &[u8]) -> Result<(), MapError> {
-        if !virt.is_multiple_of(PAGE_SIZE) || data.len() as u64 > PAGE_SIZE {
-            return Err(MapError::Unaligned(virt));
-        }
-        let (phys, _) = self.translate(virt).ok_or(MapError::Missing(virt))?;
-        let dst = phys_to_virt(phys) as *mut u8;
-        for i in 0..PAGE_SIZE as usize {
-            let byte = data.get(i).copied().unwrap_or(0);
-            // SAFETY: `phys` is the frame `virt` maps to in this space (from
-            // `translate`), reachable through the window; `i` stays below
-            // PAGE_SIZE, so the write is inside that one frame. The frame
-            // backs a task that is not running, so nothing else touches it.
-            unsafe { dst.add(i).write_volatile(byte) };
-        }
-        Ok(())
     }
 
     /// The physical address and flags `virt` maps to, if it is mapped.

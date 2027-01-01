@@ -1,0 +1,241 @@
+//! The muster: who takes a post at boot, and what each of them may do.
+//!
+//! What a boot is for is on the command line: the shell, the self-check with
+//! its services, the network demo, or one of the tests. The Keep gives out
+//! every Writ here, before anything runs, and none after.
+
+#![forbid(unsafe_code)]
+
+use crate::bootinfo::BootInfo;
+use crate::frames::Frames;
+use crate::garrison::{self, Recruit};
+use crate::sched::{self, Writ};
+use crate::{fail_closed, programs};
+
+/// Where each service listens: Michael, the Vault, and the other side of the
+/// self-check's messages.
+const MICHAEL_EP: usize = 0;
+const VAULT_EP: usize = 1;
+const PEER_EP: usize = 2;
+
+/// Michael's handles: where he listens, and then a Restart Writ for each
+/// angel on his roster (`ROSTER` in user/src/angels.rs).
+const MICHAEL_LISTENS: Writ = Writ::Listen {
+    endpoint: MICHAEL_EP,
+};
+const VAULT_POST: usize = 1;
+const RAPHAEL_POST: usize = 2;
+const GABRIEL_POST: usize = 3;
+const SHELL_POST: usize = 4;
+const CHECK_POST: usize = 5;
+
+/// The primary ATA bus, for the Vault.
+const DISK_PORTS: Writ = Writ::Io {
+    base: 0x1F0,
+    count: 8,
+};
+/// The NE2000 network card, for Gabriel.
+const NETWORK_PORTS: Writ = Writ::Io {
+    base: 0x300,
+    count: 0x20,
+};
+/// The PS/2 keyboard controller (0x60 data, 0x64 status), for the shell.
+const KEYBOARD_PORTS: Writ = Writ::Io {
+    base: 0x60,
+    count: 5,
+};
+
+/// What the Keep waits for, once everyone is at their post.
+pub enum Watch {
+    /// Nothing: it only keeps the peace.
+    Peace,
+    /// The shell has the screen.
+    Shell,
+    /// The self-check, and Gabriel too if he is to prove the network.
+    Checks {
+        check: usize,
+        gabriel: Option<usize>,
+    },
+    /// A task that crashes, which must not trouble Michael.
+    Crash { check: usize, michael: usize },
+    /// An angel that falls once, and ends well after Michael raises it.
+    Healing(usize),
+    /// Gabriel, alone on the network.
+    Network(usize),
+}
+
+/// Give everyone this boot needs a post.
+pub fn muster(boot: &BootInfo, frames: &mut Frames) -> Watch {
+    let mut hall = Hall { frames };
+    if let Some(role) = boot.value("net") {
+        return Watch::Network(hall.gabriel(match role {
+            "server" => abi::gabriel::SERVER,
+            "client" => abi::gabriel::CLIENT,
+            _ => abi::gabriel::DHCP,
+        }));
+    }
+
+    // Michael comes first.
+    let michael = hall.stand("michael", programs::MICHAEL, 0, &[MICHAEL_LISTENS]);
+    let watch_over = |post, slot| sched::grant(michael, post, Writ::Restart { slot });
+
+    match boot.value("test") {
+        Some("supervise") => {
+            let angel = hall.stand("check", programs::CHECK, abi::check::FALL_ONCE, &[]);
+            watch_over(CHECK_POST, angel);
+            return Watch::Healing(angel);
+        }
+        Some("crash") => {
+            let check = hall.stand("check", programs::CHECK, abi::check::CRASH, &[]);
+            return Watch::Crash { check, michael };
+        }
+        Some("taskstack") => {
+            // A kernel task that overflows its stack: a ring-0 fault, so the
+            // Keep stops rather than ending just the task.
+            kprintln!("[keep] test: overflowing a kernel task's stack");
+            if sched::spawn("overflow", crate::overflow, 0).is_none() {
+                fail_closed();
+            }
+            return Watch::Peace;
+        }
+        _ => {}
+    }
+
+    // What a person meets: the shell, with the Vault for its files, and
+    // Raphael to pick the version it runs. Michael is there if one falls.
+    if boot.has_word("shell") {
+        let ask = |endpoint| Writ::Ask {
+            endpoint,
+            badge: abi::badge::SHELL,
+        };
+        let writs = [
+            KEYBOARD_PORTS,
+            Writ::Console,
+            ask(MICHAEL_EP),
+            ask(VAULT_EP),
+        ];
+        let shell = hall.hold("shell", programs::SHELL, 0, &writs);
+        watch_over(SHELL_POST, shell);
+        watch_over(VAULT_POST, hall.vault());
+        let ask_vault = Writ::Ask {
+            endpoint: VAULT_EP,
+            badge: abi::badge::RAPHAEL,
+        };
+        let writs = [ask_vault, Writ::Console, Writ::Update { slot: shell }];
+        let raphael = hall.stand("raphael", programs::RAPHAEL, 0, &writs);
+        watch_over(RAPHAEL_POST, raphael);
+        return Watch::Shell;
+    }
+
+    // The self-check, and the services it checks. On a plain PC or virtual
+    // machine (`console`) it assumes neither a disk nor a network card.
+    if boot.has_word("console") {
+        let check = hall.check(abi::check::CONSOLE);
+        return Watch::Checks {
+            check,
+            gabriel: None,
+        };
+    }
+    let check = hall.check(abi::check::CALLS);
+    watch_over(VAULT_POST, hall.vault());
+    let gabriel = hall.gabriel(abi::gabriel::DHCP);
+    watch_over(GABRIEL_POST, gabriel);
+    Watch::Checks {
+        check,
+        gabriel: Some(gabriel),
+    }
+}
+
+/// Where they gather: whoever takes a post gets the frames they run in here.
+struct Hall<'a> {
+    frames: &'a mut Frames,
+}
+
+impl Hall<'_> {
+    /// Give `recruit` a post, or stop if that can't be done. Returns their
+    /// slot.
+    fn enlist(&mut self, recruit: Recruit) -> usize {
+        match garrison::enlist(&recruit, self.frames) {
+            Some(slot) => slot,
+            None => {
+                let name = recruit.name;
+                kprintln!("[keep] user: no slot or no memory for {name}; stopping");
+                fail_closed();
+            }
+        }
+    }
+
+    /// Give a program a post, and start it.
+    fn stand(
+        &mut self,
+        name: &'static str,
+        image: &'static [u8],
+        role: u64,
+        writs: &[Writ],
+    ) -> usize {
+        let slot = self.enlist(Recruit {
+            name,
+            image,
+            role,
+            writs,
+            updatable: false,
+        });
+        if !garrison::start(slot, 0) {
+            kprintln!("[keep] user: can't start {name}; stopping");
+            fail_closed();
+        }
+        kprintln!("[keep] user: task {slot} ({name}) ready in ring 3");
+        slot
+    }
+
+    /// Give a program a post with two sides, for whoever gets an Update Writ
+    /// for it to start.
+    fn hold(
+        &mut self,
+        name: &'static str,
+        image: &'static [u8],
+        role: u64,
+        writs: &[Writ],
+    ) -> usize {
+        let slot = self.enlist(Recruit {
+            name,
+            image,
+            role,
+            writs,
+            updatable: true,
+        });
+        kprintln!("[keep] user: task {slot} ({name}) held until its version is picked");
+        slot
+    }
+
+    /// The self-check, and two more copies of it: the peer, which it trades
+    /// messages with and then updates, and one that the peer leaves waiting.
+    fn check(&mut self, role: u64) -> usize {
+        let image = programs::CHECK;
+        let listen = Writ::Listen { endpoint: PEER_EP };
+        let peer = self.hold("peer", image, abi::check::PEER, &[listen]);
+        let ask = |endpoint| Writ::Ask {
+            endpoint,
+            badge: abi::badge::CHECK,
+        };
+        let left = self.hold("left", image, abi::check::LEFT_WAITING, &[ask(PEER_EP)]);
+        let writs = [
+            ask(MICHAEL_EP),
+            ask(VAULT_EP),
+            ask(PEER_EP),
+            Writ::Update { slot: peer },
+            Writ::Restart { slot: left },
+            Writ::File(programs::WARD),
+        ];
+        self.stand("check", image, role, &writs)
+    }
+
+    fn vault(&mut self) -> usize {
+        let listen = Writ::Listen { endpoint: VAULT_EP };
+        self.stand("vault", programs::VAULT, 0, &[DISK_PORTS, listen])
+    }
+
+    fn gabriel(&mut self, role: u64) -> usize {
+        self.stand("gabriel", programs::GABRIEL, role, &[NETWORK_PORTS])
+    }
+}

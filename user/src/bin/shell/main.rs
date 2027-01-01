@@ -20,8 +20,8 @@ use core::fmt::{Arguments, Write};
 use line::{History, read_line};
 use seal::{Approval, Kind, Manifest, RoundTable, SeatKeys, image_hash, verify_image};
 use user::TICKS_PER_SECOND;
-use user::abi::arg;
 use user::abi::console::{DARK_GRAY, GOLD, GOLD_DARK, LIGHT_GRAY, LIGHT_GREEN, LIGHT_RED, WHITE};
+use user::abi::{INTERFACE, RELEASE, arg};
 use user::angels::{self, MAX_LIST, State};
 use user::console::Console;
 use user::ps2::Keyboard;
@@ -44,24 +44,41 @@ mod line;
 user::program!(main);
 
 fn main(arg: u64) -> ! {
-    let falls = arg::falls(arg);
-    if falls > 0 {
-        SCREEN.colored(LIGHT_GREEN, "Michael brought the shell back.");
-        SCREEN.color(DARK_GRAY);
-        say!("  Falls so far: {falls}. The Keep never stopped.\n");
-    }
-
+    greet(arg);
     let mut keyboard = Keyboard::new(KEYBOARD);
     let mut history = History::new();
     loop {
         SCREEN.colored(GOLD, "rook> ");
         SCREEN.color(WHITE);
+        // A shell that gets this far works, as far as it can tell.
+        let _ = user::check_in();
         let line = read_line(&mut keyboard, &history);
         SCREEN.color(LIGHT_GRAY);
         if let Some(line) = line {
             history.add(line);
             run(line.text().trim(), &mut keyboard);
         }
+    }
+}
+
+/// Say why the shell is new here, if it isn't just the machine starting.
+fn greet(arg: u64) {
+    let falls = arg::falls(arg);
+    if falls > 0 {
+        SCREEN.colored(LIGHT_GREEN, "Michael brought the shell back.");
+        SCREEN.color(DARK_GRAY);
+        say!("  Falls so far: {falls}. The Keep never stopped.\n");
+    }
+    match arg::news(arg) {
+        arg::UPDATED => {
+            SCREEN.color(LIGHT_GREEN);
+            say!("The shell is now release {RELEASE}.\n");
+        }
+        arg::BACK => {
+            SCREEN.color(LIGHT_RED);
+            say!("A newer shell didn't work, so Raphael went back to release {RELEASE}.\n");
+        }
+        _ => {}
     }
 }
 
@@ -167,6 +184,9 @@ fn help() {
 }
 
 fn about() {
+    SCREEN.color(GOLD_DARK);
+    say!("Rook {RELEASE}");
+    SCREEN.color(LIGHT_GRAY);
     say!(
         "Rook is an operating system written from scratch in Rust, security first.\n\
          The Keep, its kernel, stays small; drivers, storage and this shell are\n\
@@ -195,6 +215,7 @@ fn angel_list() {
             State::Standing => SCREEN.colored(LIGHT_GREEN, "standing"),
             State::Done => SCREEN.colored(DARK_GRAY, "done"),
             State::Fallen => SCREEN.colored(LIGHT_RED, "fallen"),
+            State::Held => SCREEN.colored(DARK_GRAY, "held back"),
         }
         SCREEN.color(DARK_GRAY);
         match angel.falls {
@@ -214,9 +235,12 @@ fn seal_demo() {
     let Some(table) = RoundTable::new(1, 1, &[one.public(), two.public()]) else {
         return verdict(false, format_args!(""));
     };
+    let Some(demo) = Kind::image("demo", INTERFACE) else {
+        return verdict(false, format_args!(""));
+    };
     let hash = image_hash(b"rook console demo image");
     let manifest = Manifest {
-        kind: Kind::Image,
+        kind: demo,
         payload_hash: hash,
         version: 1,
         table_version: 1,
@@ -227,8 +251,8 @@ fn seal_demo() {
     let other = image_hash(b"some other image");
     let now = user::now();
     verdict(
-        verify_image(&table, &manifest, &hash, &approvals, now, 0).is_ok()
-            && verify_image(&table, &manifest, &other, &approvals, now, 0).is_err(),
+        verify_image(&table, &manifest, demo, &hash, &approvals, now, 0).is_ok()
+            && verify_image(&table, &manifest, demo, &other, &approvals, now, 0).is_err(),
         format_args!("the seal holds for its image, and for no other"),
     );
 }

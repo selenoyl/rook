@@ -37,9 +37,19 @@ name = "net"
 version = "0.9.0"
 
 [[package]]
+name = "remedy"
+version = "0.9.0"
+dependencies = [
+ "abi",
+ "seal",
+ "vault",
+]
+
+[[package]]
 name = "seal"
 version = "0.9.0"
 dependencies = [
+ "abi",
  "crypto",
 ]
 
@@ -60,6 +70,7 @@ dependencies = [
  "crypto",
  "drawbridge",
  "net",
+ "remedy",
  "seal",
  "vault",
 ]

@@ -1,11 +1,8 @@
 //! Loading a user program into an address space of its own.
 //!
-//! This is a Gatehouse: it reads an ELF file the Keep ships and refuses
-//! anything malformed rather than trusting it. Even though these programs
-//! are built alongside the Keep, the loader treats their headers as
-//! untrusted input, so the same code can one day load a program that
-//! arrived from outside. It parses no more of ELF than Rook uses: 64-bit
-//! executables with loadable segments.
+//! This is a Gatehouse: it reads an ELF file, which may have come with an
+//! update, and refuses anything malformed rather than trusting it. It parses
+//! no more of ELF than Rook uses: 64-bit executables with loadable segments.
 //!
 //! Each program gets a fresh address space that shares the Keep's higher
 //! half (so the Keep stays mapped while the program runs) and has the
@@ -137,7 +134,7 @@ fn parse_header(elf: &[u8]) -> Result<Header, LoadError> {
 /// Call `page` for every page of every loadable segment: its virtual
 /// address, the flags it must be mapped with, and the file bytes that fall
 /// in that page (empty for `.bss` and padding). All the Gatehouse segment
-/// checks live here, so `load` and `reload` enforce them alike.
+/// checks live here.
 fn walk_segments(
     elf: &[u8],
     header: &Header,
@@ -235,24 +232,6 @@ pub fn load(
         entry: header.entry,
         stack_top: USER_STACK_TOP,
     })
-}
-
-/// Reload `elf` into an existing address space: re-copy every loadable
-/// segment and re-zero the stack, reusing the frames already mapped. It
-/// allocates nothing, so the Keep can heal a crashed task after the frame
-/// allocator is sealed. `space` must be the one first loaded from this same
-/// `elf`, and its task must not be running.
-pub fn reload(space: &AddressSpace, elf: &[u8]) -> Result<(), LoadError> {
-    let header = parse_header(elf)?;
-    walk_segments(elf, &header, |virt, _flags, data| {
-        space.fill_mapped(virt, data).map_err(LoadError::Map)
-    })?;
-    let mut virt = user_stack_base();
-    while virt < USER_STACK_TOP {
-        space.fill_mapped(virt, &[]).map_err(LoadError::Map)?;
-        virt = virt.checked_add(PAGE_SIZE).ok_or(LoadError::Truncated)?;
-    }
-    Ok(())
 }
 
 /// Map the task's stack: `USER_STACK_SIZE` of writable, no-execute pages

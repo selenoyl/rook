@@ -1,0 +1,18 @@
+[package]
+name = "remedy"
+description = "Remedy: sealed updates, tried before they are trusted"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+test = true
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+seal = { path = "../seal" }
+vault = { path = "../vault" }
+
+[lints]
+workspace = true

@@ -14,9 +14,10 @@ use crate::arch;
 use crate::arch::cpu;
 use crate::arch::paging::AddressSpace;
 use crate::arch::task::{Context, SyscallFrame};
+use crate::garrison;
 use crate::sched::{self, Span};
 use abi::{
-    Error, HASH_LEN, MAX_IO_WORDS, MAX_LOG, MAX_MESSAGE, MAX_PRINT, MAX_RANDOM, MAX_READ_SEAL,
+    Error, HASH_LEN, MAX_IO_WORDS, MAX_LOG, MAX_MESSAGE, MAX_PART, MAX_PRINT, MAX_RANDOM,
     MAX_SLEEP, call,
 };
 
@@ -76,7 +77,7 @@ pub fn handle(frame: SyscallFrame) -> Context {
             frame.context()
         }
         call::WATCH => {
-            frame.set_result(sched::watch(args[0]));
+            frame.set_result(watch(args[0]));
             frame.context()
         }
         call::IO_IN => {
@@ -111,12 +112,20 @@ pub fn handle(frame: SyscallFrame) -> Context {
             frame.set_result(print(args[0], args[1], args[2]));
             frame.context()
         }
-        call::READ_SEAL => {
-            frame.set_result(read_seal(args[0], args[1], args[2], args[3]));
+        call::READ => {
+            frame.set_result(read(args[0], args[1], args[2], args[3]));
             frame.context()
         }
         call::MEASURE => {
             frame.set_result(measure(args[0], args[1]));
+            frame.context()
+        }
+        call::STAGE => {
+            frame.set_result(stage(args[0], args[1], args[2], args[3]));
+            frame.context()
+        }
+        call::CHECK_IN => {
+            frame.set_result(check_in(args[0]));
             frame.context()
         }
         _ => {
@@ -306,80 +315,106 @@ fn random(address: u64, length: u64) -> u64 {
     0
 }
 
-/// RESTART: start the task a Restart Writ at `handle` names again. The Keep
-/// reloads its image into the frames it already holds, allocating nothing,
-/// and tells it how often it has fallen. Refused without the Writ, or if
-/// the task has not ended: a live one can't be reset out from under itself.
+/// What a call that either worked or didn't returns.
+fn done(worked: bool) -> u64 {
+    if worked {
+        0
+    } else {
+        Error::BadArgument.to_raw()
+    }
+}
+
+/// WATCH: how the task that a Restart or Update Writ at `handle` names is
+/// doing.
+fn watch(handle: u64) -> u64 {
+    match sched::watched(handle) {
+        Some(slot) => sched::status(slot),
+        None => Error::BadCapability.to_raw(),
+    }
+}
+
+/// CHECK_IN: the task is up, and says which release it is. No Writ is
+/// needed, as it speaks only for itself.
+fn check_in(release: u64) -> u64 {
+    // It has to fit in a status.
+    let fits = (1..=u64::from(u32::MAX)).contains(&release);
+    if fits {
+        sched::check_in(release);
+    }
+    done(fits)
+}
+
+/// RESTART: start the task that a Restart or Update Writ at `handle` names,
+/// and tell it how often it has fallen. Refused while it is alive: a running
+/// task isn't reset with this.
 fn restart(handle: u64, falls: u64) -> u64 {
-    let Some(task) = sched::restart_recipe(handle) else {
-        return Error::BadCapability.to_raw();
-    };
-    if sched::outcome(task.slot).is_none() {
-        return Error::BadArgument.to_raw();
-    }
-    let space = AddressSpace::from_root(task.space_root);
-    let arg = abi::arg::new(task.role, falls);
-    if crate::user::reload(&space, task.image).is_ok()
-        && sched::restart(task.slot, task.entry, task.stack_top, arg)
-    {
-        0
-    } else {
-        Error::BadArgument.to_raw()
+    match sched::watched(handle) {
+        Some(slot) => done(garrison::start(slot, falls)),
+        None => Error::BadCapability.to_raw(),
     }
 }
 
-/// UPDATE: live-update the task an Update Writ at `handle` names, swapping
-/// it into its second (B) image. Refused without the Writ, or if the target
-/// is the caller itself (a task cannot re-image itself out from under the
-/// running syscall).
-fn update(handle: u64, arg: u64) -> u64 {
-    let Some(new) = sched::update_recipe(handle) else {
-        return Error::BadCapability.to_raw();
-    };
-    if sched::is_current(new.slot) {
-        return Error::BadArgument.to_raw();
-    }
-    if sched::reimage(new.slot, new.space_root, new.entry, new.stack_top, arg) {
-        0
-    } else {
-        Error::BadArgument.to_raw()
+/// UPDATE: have the task that an Update Writ at `handle` names run the image
+/// on its other side. A task can't do that to itself.
+fn update(handle: u64, news: u64) -> u64 {
+    match sched::updated(handle) {
+        Some(slot) => done(garrison::swap(slot, news)),
+        None => Error::BadCapability.to_raw(),
     }
 }
 
-/// READ_SEAL: copy part of the seal that came with an update to the holder
-/// of its Update Writ. Returns how many bytes were copied.
-fn read_seal(handle: u64, offset: u64, address: u64, length: u64) -> u64 {
-    let Some(new) = sched::update_recipe(handle) else {
+/// STAGE: put part of an image on the other side of the task that an Update
+/// Writ at `handle` names.
+fn stage(handle: u64, offset: u64, address: u64, length: u64) -> u64 {
+    let Some(slot) = sched::updated(handle) else {
         return Error::BadCapability.to_raw();
     };
-    if length > MAX_READ_SEAL {
+    if length > MAX_PART {
         return Error::TooLong.to_raw();
     }
-    let rest = usize::try_from(offset)
-        .ok()
-        .and_then(|offset| new.seal.get(offset..))
-        .unwrap_or(&[]);
-    let part = &rest[..rest.len().min(length as usize)];
-    if part.is_empty() {
-        return 0;
-    }
-    if !AddressSpace::current().user_range_writable(address, part.len() as u64) {
+    if !AddressSpace::current().user_range_ok(address, length) {
         return Error::BadAddress.to_raw();
     }
-    cpu::copy_to_user(address, part);
-    part.len() as u64
+    let staged = garrison::stage(slot, offset, length as usize, |part| {
+        cpu::copy_from_user(part, address);
+    });
+    staged.map_or_else(Error::to_raw, |()| 0)
 }
 
-/// MEASURE: tell the holder of an Update Writ the hash of the image that
-/// Writ would swap in. The Keep took it from the bytes it loaded, so a seal
-/// checked against it is a seal on the code that will run.
+/// MEASURE: the hash of the image on the other side of the task that an
+/// Update Writ at `handle` names. The Keep takes it from the bytes it would
+/// load, so a seal checked against it is a seal on the code that will run.
 fn measure(handle: u64, address: u64) -> u64 {
-    let Some(new) = sched::update_recipe(handle) else {
+    let Some(slot) = sched::updated(handle) else {
         return Error::BadCapability.to_raw();
     };
     if !AddressSpace::current().user_range_writable(address, HASH_LEN as u64) {
         return Error::BadAddress.to_raw();
     }
-    cpu::copy_to_user(address, &new.image_hash);
+    let Some(hash) = garrison::measure(slot) else {
+        return Error::BadArgument.to_raw();
+    };
+    cpu::copy_to_user(address, &hash);
     0
+}
+
+/// READ: copy part of the file that a File Writ at `handle` names. Returns
+/// how many bytes were copied.
+fn read(handle: u64, offset: u64, address: u64, length: u64) -> u64 {
+    let Some(file) = sched::file(handle) else {
+        return Error::BadCapability.to_raw();
+    };
+    if length > MAX_PART {
+        return Error::TooLong.to_raw();
+    }
+    let rest = usize::try_from(offset)
+        .ok()
+        .and_then(|offset| file.get(offset..))
+        .unwrap_or(&[]);
+    let part = &rest[..rest.len().min(length as usize)];
+    if !AddressSpace::current().user_range_writable(address, part.len() as u64) {
+        return Error::BadAddress.to_raw();
+    }
+    cpu::copy_to_user(address, part);
+    part.len() as u64
 }

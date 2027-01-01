@@ -35,13 +35,16 @@ struct Start {
     arg: u64,
 }
 
-/// Claim stack slot `slot` for a new task. Returns false if `slot` is out
-/// of range or already taken.
-fn claim(slot: usize) -> bool {
-    let Some(bit) = u32::try_from(slot).ok().and_then(|s| 1u32.checked_shl(s)) else {
-        return false;
-    };
-    slot < TASK_SLOTS && TAKEN.fetch_or(bit, Ordering::Relaxed) & bit == 0
+/// The bit for stack slot `slot` in `TAKEN`, unless it is the idle task's or
+/// out of range.
+fn bit(slot: usize) -> Option<u32> {
+    (1..TASK_SLOTS).contains(&slot).then(|| 1 << slot)
+}
+
+/// Claim stack slot `slot` for a new task, for good. Returns false if it is
+/// out of range or already taken.
+pub fn claim(slot: usize) -> bool {
+    bit(slot).is_some_and(|bit| TAKEN.fetch_or(bit, Ordering::Relaxed) & bit == 0)
 }
 
 impl Context {
@@ -74,47 +77,18 @@ impl Context {
         Some(Context { frame })
     }
 
-    /// A new ring-3 task in stack slot `slot`, which the slot's stack
-    /// serves as kernel stack (where it traps) while it runs on
-    /// `user_stack_top` in its own address space, starting at `entry`.
-    /// Returns None if `slot` is out of range or already used.
+    /// The start of a ring-3 task: at `entry`, on `user_stack_top` in its own
+    /// address space. Stack slot `slot`, which it claimed before, is where it
+    /// traps. It may have run before, but must not be running now: whatever
+    /// was on that stack is gone. Returns None if the slot isn't claimed.
     pub fn new_user(slot: usize, entry: u64, user_stack_top: u64, arg: u64) -> Option<Context> {
-        if !claim(slot) {
+        if TAKEN.load(Ordering::Relaxed) & bit(slot)? == 0 {
             return None;
         }
         // The frame sits at the very top of the kernel stack, so once the
         // trap entry returns to ring 3 the kernel stack is empty for the
         // next trap. The user stack's own return slot is already zero.
         let frame = stack_top(slot) - size_of::<TrapFrame>() as u64;
-        // SAFETY: `claim` just took this slot; its stack is mapped
-        // read-write and nothing runs on it. The frame is in the stack's
-        // top 176 bytes, 8-aligned.
-        write_frame(
-            frame,
-            Start {
-                rip: entry,
-                cs: USER_CODE,
-                ss: USER_DATA,
-                rsp: user_stack_top - 8,
-                arg,
-            },
-        );
-        Some(Context { frame })
-    }
-
-    /// Rebuild a ring-3 start frame for a slot already claimed — a restart.
-    /// Same kernel stack, a fresh entry, user stack and argument. Returns
-    /// None if `slot` is out of range. Unlike `new_user` it does not claim
-    /// the slot, since the task that crashed already holds it.
-    pub fn reenter_user(slot: usize, entry: u64, user_stack_top: u64, arg: u64) -> Option<Context> {
-        if slot >= TASK_SLOTS {
-            return None;
-        }
-        let frame = stack_top(slot) - size_of::<TrapFrame>() as u64;
-        // SAFETY: the slot was claimed when the task first spawned and is
-        // not running now (it crashed or exited), so its kernel stack is
-        // mapped read-write and nothing else uses it. The frame is in the
-        // stack's top 176 bytes, 8-aligned.
         write_frame(
             frame,
             Start {
@@ -211,7 +185,8 @@ fn write_frame(frame: u64, start: Start) {
         ss: u64::from(start.ss),
         ..TrapFrame::ZERO
     };
-    // SAFETY: the callers pass a `frame` inside a stack slot they just
-    // claimed, mapped read-write with nothing else on it, and 8-aligned.
+    // SAFETY: the callers pass a `frame` in the top bytes of a claimed stack
+    // slot whose task isn't running, so nothing else is on it. It is mapped
+    // read-write, and 8-aligned.
     unsafe { (frame as *mut TrapFrame).write(regs) };
 }

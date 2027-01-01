@@ -4,7 +4,8 @@
 //! An angel that ends well is done, and he leaves it be. One that faults,
 //! panics or gives up is started afresh, with its memory as new, and told
 //! how often it has fallen. If it keeps falling he lets it rest longer each
-//! time, so that it can't take up the whole machine.
+//! time, so that it can't take up the whole machine. One that hasn't started
+//! yet is Raphael's to start.
 //!
 //! The Keep seeds his capability table at boot:
 //!   handle 0   listen: whoever asks gets the angel list
@@ -81,8 +82,9 @@ impl Post {
             return;
         };
         let now = user::now();
-        match (status::kind(seen), status::code(seen)) {
+        match (status::kind(seen), status::detail(seen)) {
             (status::ALIVE, _) => self.state = Some(State::Standing),
+            (status::HELD, _) => self.state = Some(State::Held),
             (status::EXITED, 0) => {
                 if self.state != Some(State::Done) {
                     user::logln!("{} is done, and ended well", self.name);

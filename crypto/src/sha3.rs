@@ -111,6 +111,11 @@ fn absorb(rate: usize, domain: u8, input: &[u8]) -> [u64; 25] {
 /// domain-separation byte, then squeeze `out.len()` bytes into `out`.
 fn keccak(rate: usize, domain: u8, input: &[u8], out: &mut [u8]) {
     let mut a = absorb(rate, domain, input);
+    squeeze(&mut a, rate, out);
+}
+
+/// Fill `out` from a state that has absorbed all of its input.
+fn squeeze(a: &mut [u64; 25], rate: usize, out: &mut [u8]) {
     let mut done = 0;
     loop {
         for &word in &a[..rate / 8] {
@@ -125,36 +130,28 @@ fn keccak(rate: usize, domain: u8, input: &[u8], out: &mut [u8]) {
         if done >= out.len() {
             return;
         }
-        keccak_f1600(&mut a);
+        keccak_f1600(a);
     }
 }
 
-/// A streaming SHAKE256: absorb the input in pieces, then squeeze any
-/// number of output bytes. SLH-DSA hashes long, multi-part messages, so it
-/// needs this rather than the one-shot form.
-pub struct Shake256 {
+/// Takes input in pieces, for the functions with a rate of 136 bytes.
+#[derive(Clone)]
+struct Absorber {
     a: [u64; 25],
     block: [u8; RATE_256],
     filled: usize,
 }
 
-impl Default for Shake256 {
-    fn default() -> Shake256 {
-        Shake256 {
-            a: [0u64; 25],
-            block: [0u8; RATE_256],
+impl Absorber {
+    const fn new() -> Absorber {
+        Absorber {
+            a: [0; 25],
+            block: [0; RATE_256],
             filled: 0,
         }
     }
-}
 
-impl Shake256 {
-    pub fn new() -> Shake256 {
-        Shake256::default()
-    }
-
-    /// Absorb more input.
-    pub fn absorb(&mut self, mut data: &[u8]) {
+    fn absorb(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
             let take = core::cmp::min(RATE_256 - self.filled, data.len());
             self.block[self.filled..self.filled + take].copy_from_slice(&data[..take]);
@@ -168,31 +165,71 @@ impl Shake256 {
         }
     }
 
-    /// Pad and squeeze the output into `out`.
-    pub fn finalize(mut self, out: &mut [u8]) {
+    /// Pad with the domain-separation byte, and squeeze into `out`.
+    fn finalize(mut self, domain: u8, out: &mut [u8]) {
         for b in self.block[self.filled..].iter_mut() {
             *b = 0;
         }
-        self.block[self.filled] ^= 0x1f;
+        self.block[self.filled] ^= domain;
         self.block[RATE_256 - 1] ^= 0x80;
         absorb_block(&mut self.a, &self.block, RATE_256);
         keccak_f1600(&mut self.a);
-        let mut done = 0;
-        loop {
-            for &word in &self.a[..RATE_256 / 8] {
-                if done >= out.len() {
-                    return;
-                }
-                let bytes = word.to_le_bytes();
-                let take = core::cmp::min(8, out.len() - done);
-                out[done..done + take].copy_from_slice(&bytes[..take]);
-                done += take;
-            }
-            if done >= out.len() {
-                return;
-            }
-            keccak_f1600(&mut self.a);
-        }
+        squeeze(&mut self.a, RATE_256, out);
+    }
+}
+
+/// A streaming SHAKE256: absorb the input in pieces, then squeeze any
+/// number of output bytes. SLH-DSA hashes long, multi-part messages, so it
+/// needs this rather than the one-shot form.
+pub struct Shake256(Absorber);
+
+impl Default for Shake256 {
+    fn default() -> Shake256 {
+        Shake256(Absorber::new())
+    }
+}
+
+impl Shake256 {
+    pub fn new() -> Shake256 {
+        Shake256::default()
+    }
+
+    /// Absorb more input.
+    pub fn absorb(&mut self, data: &[u8]) {
+        self.0.absorb(data);
+    }
+
+    /// Pad and squeeze the output into `out`.
+    pub fn finalize(self, out: &mut [u8]) {
+        self.0.finalize(0x1f, out);
+    }
+}
+
+/// A streaming SHA3-256, for input that arrives in pieces.
+#[derive(Clone)]
+pub struct Sha3_256(Absorber);
+
+impl Default for Sha3_256 {
+    fn default() -> Sha3_256 {
+        Sha3_256::new()
+    }
+}
+
+impl Sha3_256 {
+    pub const fn new() -> Sha3_256 {
+        Sha3_256(Absorber::new())
+    }
+
+    /// Take in more input.
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.absorb(data);
+    }
+
+    /// The hash of all of it.
+    pub fn finalize(self) -> [u8; 32] {
+        let mut out = [0; 32];
+        self.0.finalize(0x06, &mut out);
+        out
     }
 }
 

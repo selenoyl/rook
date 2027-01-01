@@ -8,7 +8,7 @@ system are named for angels.
 | Service | Role | What it does |
 | --- | --- | --- |
 | **Michael** | the supervisor | watches other tasks and brings them back when they fall |
-| **Raphael** | the healer | applies updates, and only sealed ones |
+| **Raphael** | the healer | picks the release a program runs, and goes back if a new one doesn't work |
 | **Gabriel** | the messenger | drives the network card and talks to other machines |
 | **The Vault** | storage | drives the disk and keeps files on it, through power cuts too |
 | **The shell** | the console | the keyboard and the screen, for a person |
@@ -18,8 +18,8 @@ system are named for angels.
 <sub>`user/src/bin/michael.rs`</sub>
 
 Michael watches over the other angels. For each he holds a **Restart Writ**,
-which lets him see how it is doing and have the Keep reload it and start it
-afresh when it falls. That is how the shell comes back. An angel that keeps
+which lets him see how it is doing and have the Keep start it afresh when it
+falls. That is how the shell comes back. An angel that keeps
 falling rests a little longer each time, so that it can't take up the whole
 machine.
 
@@ -46,32 +46,43 @@ Michael sees it fall, and a moment later you have a fresh prompt.
 
 ## Raphael: sealed updates
 
-<sub>`user/src/bin/raphael.rs`</sub>
+<sub>`remedy/`, `user/src/bin/raphael.rs`</sub>
 
-Raphael swaps a running program for a new version, if the **Round Table**
-sealed it:
+Raphael picks the release a program runs: the one that came with the boot
+image, or a newer one from the Vault. Today that program is the shell, and it
+doesn't start until he has picked.
 
-1. On the build machine, seats of the Round Table sign the hash of the new
-   image, each with Ed25519 **and** SLH-DSA (`seal/examples/great_seal.rs`).
-   Two of the three seats must sign.
-2. At boot, before it stops allocating memory for good, the Keep loads the new
-   image into an address space of its own and takes the hash of those bytes.
-3. Raphael asks the Keep for that hash and for the seal, and checks that the
-   Table sealed exactly that image and that it isn't older than what runs.
-4. Only then does he use his **Update Writ**: the Keep switches the task to the
-   new address space and starts it afresh, with the Writs it already had.
+**An update has to be sealed.** On the build machine, seats of the **Round
+Table** sign the program's name, its release, and the hash of its image, each
+with Ed25519 **and** SLH-DSA (`seal/examples/great_seal.rs`). Two of the three
+seats must sign. Raphael checks the signatures before he touches the image.
+Then he gives it to the Keep, and compares the seal with the hash the Keep took
+of the very bytes it would run.
 
-Raphael holds only the Table's public keys, so nothing on the machine could
-make a seal. The boot tests show both sides: a sealed version takes over from a
-running one, and an image the seal is not for never runs.
+**It has to prove itself.** A new release is on trial: it has ten seconds to
+check in with the Keep, which the shell does once its prompt is up. If it
+crashes, hangs, or turns out to be another release, the one before it comes
+back and the shell says so.
+
+**Nothing older starts again.** Once a release has worked, Raphael writes that
+in the ledger. From then on an older one won't start on this machine, however
+well it is sealed, so nobody can bring an old hole back with an old release. If
+there is nothing else at hand, he says so on the screen and no shell starts.
+
+A power cut does no harm here either. A test cuts the power after every write
+there is, and checks that the machine still comes up with the right release.
 
 What it doesn't do yet, plainly:
 
-- The update is built into the Keep's image. It doesn't arrive over the network.
-- The version counter that stops a rollback isn't kept across a reboot.
+- Updates don't arrive over the network. They have to be put into the Vault on
+  another computer.
+- The ledger is a file on the disk. Whoever can write to the disk from outside
+  Rook can turn it back, and so can a new disk. It takes special hardware to
+  prevent that.
+- An approval says when it expires, but Rook doesn't know what day it is.
+- The other programs come with the boot image, and nothing checks that image.
 - The Keep takes Raphael's word. Checking seals is his job, and he alone holds
-  the Writ, but the Keep doesn't check them itself. Programs that start at boot
-  aren't checked against a seal either.
+  the Writ, but the Keep doesn't check them itself.
 - The Table is a development one, whose secrets are public.
 
 ## The Vault: storage
@@ -100,7 +111,7 @@ asking, and the files are divided into areas:
 | --- | --- | --- |
 | `home` | the shell | your files |
 | `releases` | Raphael; Gabriel may read | updates to keep and pass on |
-| `ledger` | Raphael | which versions may no longer run |
+| `ledger` | Raphael | which releases have worked, so that nothing older runs |
 | `keys` | Gabriel | who this machine is, and whom it knows |
 
 A Vault has room for 256 files, with names of up to 32 characters and no

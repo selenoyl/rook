@@ -46,7 +46,7 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
     Keep's higher half (so the Keep stays mapped) and has the program's
     segments and a guard-paged stack in the lower half;
   - a program reaches the Keep only through **system calls** (`int 0x80`):
-    nineteen of them, listed in `abi/src/lib.rs`. Every argument is
+    twenty-one of them, listed in `abi/src/lib.rs`. Every argument is
     checked; a buffer a task names is confirmed to lie in the task's own
     memory before the Keep reads it, and anything refused comes back as an
     error, never a fault.
@@ -89,18 +89,24 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
   only in the tasks' own slots, so a task that ends leaves nothing stale
   behind.
 
-## Healing
+## Healing and updating
 
-- **Heals a crashed task.** The Keep can reload a fallen task's program
-  into its *existing* frames and restart it in place, allocating nothing
-  after boot: it re-applies the ELF (re-copying every segment, re-zeroing
-  the stack) and gives the slot a fresh start. The supervisor drives this
-  through a capability: a **Restart Writ** lets Michael, from ring 3, heal a
-  specific fallen angel and no other. A boot test has an angel scribble on
-  its memory and crash; Michael starts it again, and it finds its memory as
-  new — proof the image was reloaded, not merely re-entered. He guards the
-  shell the same way: type `crash` and watch. **Raphael** swaps a task into a
-  new image by the same means; see
+- **Every start is a fresh one.** Each task has frames of its own, set aside at
+  boot. To start it, the Keep builds its address space in them from its image,
+  from scratch. Nothing of an earlier run is left, and nothing is allocated
+  after boot.
+- **Heals a crashed task.** A **Restart Writ** lets Michael, from ring 3, see
+  how an angel is doing and start it again once it has fallen: that one and no
+  other. A boot test has a program scribble on its memory and crash; Michael
+  starts it again, and it finds its memory as new. He guards the shell the same
+  way: type `crash` and watch.
+- **Updates a running task.** A task that may be updated has two sides, each
+  with frames and room for an image. An **Update Writ** lets Raphael put a new
+  image on the side that isn't in use, have the Keep take its hash, and switch
+  the task over, whatever it is doing. The side it left stays as it was, so he
+  can switch back. A program that is up and working says so by *checking in*,
+  which is how he knows whether to. The self-check updates a running program
+  and brings it back at every boot; see also
   [Services](services.md#raphael-sealed-updates).
 
 ## The screen
@@ -138,7 +144,9 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
 
 | Path | What it is |
 | --- | --- |
-| `keep/src/main.rs` | Boot sequence, self-checks, the protection attacks, fail-closed policy, supervising the first user tasks |
+| `keep/src/main.rs` | Boot sequence, self-checks, the protection attacks, fail-closed policy |
+| `keep/src/muster.rs` | Who takes a post at boot, and every Writ they get |
+| `keep/src/garrison.rs` | What each user task runs and the memory it runs in: starting it, updating it, going back |
 | `keep/src/arch/` | Everything low-level: boot assembly, CPU and the ring-0/3 walls, GDT, IDT and entry stubs, page tables, the virtual memory layout, the graphics screen, the local APIC and its timer, the legacy PIC and PIT, saved task and syscall state, the interrupt-safe cell, port I/O, serial, VGA, Multiboot access. One of the two places `unsafe` is allowed |
 | `keep/linker.ld` | Places the Keep in the higher half, each section on its own pages |
 | `keep/src/bootinfo.rs` | Parser for the boot loader's memory map, command line and graphics mode |
@@ -153,10 +161,11 @@ is a program in ring 3 that can do only what the Keep gave it a **Writ** for.
 | `keep/src/screen.rs` | The screen: letters, art and the text console, in graphics or VGA text |
 | `keep/src/banner.rs` | The start page and the boot report |
 | `abi/` | The system-call interface (call numbers, errors, message and status encodings), shared by the Keep and the user programs |
-| `user/` | Rook's user programs: Michael the supervisor, `check` the ring-3 test program, `vault` the storage service, `gabriel` the messenger, `raphael` the healer, `ward` the update he applies, and `shell` the console; `ata.rs`, `ne2000.rs` and `ps2.rs` in `user/src/` are the ring-3 disk, network and keyboard drivers. `user/src/sys.rs` is the other place `unsafe` is allowed |
+| `user/` | Rook's user programs: Michael the supervisor, `check` the ring-3 test program, `vault` the storage service, `gabriel` the messenger, `raphael` the healer, `ward` for testing updates, and `shell` the console; `ata.rs`, `ne2000.rs` and `ps2.rs` in `user/src/` are the ring-3 disk, network and keyboard drivers. `user/src/sys.rs` is the other place `unsafe` is allowed |
 | `crypto/` | Rook's cryptography, from the specs: SHA-2, SHA-3/SHAKE, HMAC, HKDF, ChaCha20-Poly1305, X25519, Ed25519, ML-KEM-1024, ML-DSA-87, SLH-DSA, verified against the official vectors. No `unsafe`, no external crates |
 | `drawbridge/` | Rook's authenticated, encrypted session protocol: a SIGMA-style handshake and a sealed data channel, built on `crypto`. No `unsafe` |
 | `seal/` | The Great Seal: the Round Table policy and k-of-n Ed25519 + SLH-DSA signatures over software updates, built on `crypto`. No `unsafe` |
+| `remedy/` | Raphael's judgment: which release may run, its trial, and going back. Host-tested, with power cuts. No `unsafe` |
 | `signet/` | The Signet: MAC and full-signature approvals of sensitive actions from a Knight, built on `crypto` and `drawbridge`. No `unsafe` |
 | `courier/` | Courier: reliable, multi-stream delivery over a lossy datagram link, each packet sealed — the transport that rides inside Drawbridge over UDP. No `unsafe` |
 | `net/` | Packet framing: Ethernet, ARP, IPv4 and UDP, parsed and built under the Gatehouse rules. No `unsafe` |

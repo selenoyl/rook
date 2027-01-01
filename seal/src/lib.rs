@@ -18,6 +18,8 @@
 //! Table itself is versioned, so an old Table can't be replayed to re-admit
 //! a retired seat. Changing the Table needs the *current* Table's approval.
 //!
+//! [`package`] is how a sealed image travels.
+//!
 //! This builds only on `crypto`, holds no secrets itself, and — like the
 //! crypto beneath it — has not been audited.
 
@@ -29,7 +31,7 @@ use crypto::{
     slhdsa_keygen, slhdsa_sign, slhdsa_verify, verify as ed25519_verify,
 };
 
-pub mod bundle;
+pub mod package;
 
 const ED_PUB: usize = 32;
 const ED_SIG: usize = 64;
@@ -39,34 +41,64 @@ const SLHDSA_PUB: usize = 32;
 /// it grows from there, and this bounds the fixed storage.
 pub const MAX_SEATS: usize = 8;
 
+/// The longest name of a program an approval can be for.
+pub const PROGRAM_LEN: usize = 16;
+
 /// Domain-separation label over an update manifest, with a version byte.
-const APPROVAL_LABEL: &[u8] = b"rook-great-seal-v1";
+const APPROVAL_LABEL: &[u8] = b"rook-great-seal-v2";
 /// Domain-separation label over a Round Table's canonical bytes.
 const TABLE_LABEL: &[u8] = b"rook-round-table-v1";
 /// Label expanding a seat secret into its three SLH-DSA seeds.
 const SEAT_SLHDSA_LABEL: u8 = 1;
 
-/// What an approval is over: an image, or a new Round Table. Mixed into the
-/// signed bytes so an image approval can never be replayed as a Table one.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What an approval is over. It is part of what a seat signs, so an approval
+/// of one thing can never be passed off as one of another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    Image,
+    /// An image of the program by this name, padded with zeros, which was
+    /// built for this version of the Keep's interface.
+    Image {
+        program: [u8; PROGRAM_LEN],
+        interface: u32,
+    },
+    /// A new Round Table.
     Table,
 }
 
 impl Kind {
-    fn byte(self) -> u8 {
+    /// An image of `program`. None if the name is empty, too long, or not
+    /// plain text.
+    pub fn image(program: &str, interface: u32) -> Option<Kind> {
+        let mut name = [0; PROGRAM_LEN];
+        name.get_mut(..program.len())?
+            .copy_from_slice(program.as_bytes());
+        let plain = !program.is_empty() && program.bytes().all(|b| b.is_ascii_graphic());
+        plain.then_some(Kind::Image {
+            program: name,
+            interface,
+        })
+    }
+
+    fn bytes(self) -> [u8; KIND_LEN] {
+        let mut bytes = [0; KIND_LEN];
         match self {
-            Kind::Image => 1,
-            Kind::Table => 2,
+            Kind::Image { program, interface } => {
+                bytes[0] = 1;
+                bytes[1..1 + PROGRAM_LEN].copy_from_slice(&program);
+                bytes[1 + PROGRAM_LEN..].copy_from_slice(&interface.to_le_bytes());
+            }
+            Kind::Table => bytes[0] = 2,
         }
+        bytes
     }
 }
+
+const KIND_LEN: usize = 1 + PROGRAM_LEN + 4;
 
 /// Why a Great Seal was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SealError {
-    /// The manifest approves a different kind of thing than asked.
+    /// The manifest approves something else than asked.
     WrongKind,
     /// The approved payload hash is not the one presented.
     HashMismatch,
@@ -82,6 +114,21 @@ pub enum SealError {
     BadSeat,
     /// The proposed Table is not well-formed.
     MalformedTable,
+}
+
+impl core::fmt::Display for SealError {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        f.write_str(match self {
+            SealError::WrongKind => "its seal is for something else",
+            SealError::HashMismatch => "its seal is for a different image",
+            SealError::Rollback => "it is older than what already ran here",
+            SealError::WrongTable => "another Round Table sealed it",
+            SealError::Expired => "its seal has expired",
+            SealError::NotEnoughSeats => "too few of the Round Table signed it",
+            SealError::BadSeat => "a seat that doesn't exist signed it",
+            SealError::MalformedTable => "the Round Table is malformed",
+        })
+    }
 }
 
 /// One seat's public half: an Ed25519 key and an SLH-DSA key.
@@ -220,15 +267,15 @@ pub struct Manifest {
 }
 
 /// The canonical bytes a seat signs for a manifest.
-const MSG_LEN: usize = APPROVAL_LABEL.len() + 1 + 32 + 8 + 8 + 8;
+const MSG_LEN: usize = APPROVAL_LABEL.len() + KIND_LEN + 32 + 8 + 8 + 8;
 
 fn manifest_message(m: &Manifest) -> [u8; MSG_LEN] {
     let mut buf = [0u8; MSG_LEN];
     let mut at = 0;
     buf[at..at + APPROVAL_LABEL.len()].copy_from_slice(APPROVAL_LABEL);
     at += APPROVAL_LABEL.len();
-    buf[at] = m.kind.byte();
-    at += 1;
+    buf[at..at + KIND_LEN].copy_from_slice(&m.kind.bytes());
+    at += KIND_LEN;
     buf[at..at + 32].copy_from_slice(&m.payload_hash);
     at += 32;
     buf[at..at + 8].copy_from_slice(&m.version.to_le_bytes());
@@ -274,65 +321,97 @@ pub fn verify_seat(seat: &Seat, m: &Manifest, approval: &SeatApproval) -> bool {
         && slhdsa_verify(&msg, &approval.slhdsa_sig, &seat.slhdsa_public)
 }
 
-/// The core k-of-n check: the manifest names this Table, has not expired,
-/// and at least `threshold` *distinct* seats signed it validly. Invalid or
-/// repeated approvals are ignored, not fatal; only a seat index outside the
-/// Table is rejected outright.
-fn enough_seats(
-    table: &RoundTable,
-    m: &Manifest,
-    approvals: &[Approval],
-    now: u64,
-) -> Result<(), SealError> {
-    if m.table_version != table.version {
-        return Err(SealError::WrongTable);
-    }
-    if now > m.expiry {
-        return Err(SealError::Expired);
-    }
-    let mut counted = [false; MAX_SEATS];
-    let mut valid = 0usize;
-    for a in approvals {
-        if a.seat >= table.count {
-            return Err(SealError::BadSeat);
+/// Counts the seats that signed a manifest, one approval at a time.
+#[derive(Default)]
+pub struct Tally {
+    signed: [bool; MAX_SEATS],
+}
+
+impl Tally {
+    /// Count an approval. One that doesn't verify, or whose seat was counted
+    /// before, changes nothing. A seat outside the Table is an error.
+    pub fn count(
+        &mut self,
+        table: &RoundTable,
+        m: &Manifest,
+        approval: &Approval,
+    ) -> Result<(), SealError> {
+        let seats = table.seats().iter().zip(&mut self.signed);
+        let (seat, signed) = seats
+            .into_iter()
+            .nth(approval.seat)
+            .ok_or(SealError::BadSeat)?;
+        if !*signed {
+            *signed = verify_seat(seat, m, approval.sig);
         }
-        if counted[a.seat] {
-            continue;
-        }
-        if verify_seat(&table.seats[a.seat], m, a.sig) {
-            counted[a.seat] = true;
-            valid += 1;
-        }
-    }
-    if valid >= usize::from(table.threshold) {
         Ok(())
-    } else {
-        Err(SealError::NotEnoughSeats)
+    }
+
+    /// Whether enough distinct seats signed.
+    pub fn enough(&self, table: &RoundTable) -> Result<(), SealError> {
+        let signed = self.signed.iter().filter(|&&signed| signed).count();
+        if signed >= usize::from(table.threshold) {
+            Ok(())
+        } else {
+            Err(SealError::NotEnoughSeats)
+        }
     }
 }
 
+impl Manifest {
+    /// Check everything but the signatures and the payload's hash: that this
+    /// is for `what`, not below version `floor`, under this `table`, and not
+    /// yet expired at `now`.
+    pub fn applies(
+        &self,
+        table: &RoundTable,
+        what: Kind,
+        now: u64,
+        floor: u64,
+    ) -> Result<(), SealError> {
+        if self.kind != what {
+            return Err(SealError::WrongKind);
+        }
+        if self.version < floor {
+            return Err(SealError::Rollback);
+        }
+        if self.table_version != table.version {
+            return Err(SealError::WrongTable);
+        }
+        if now > self.expiry {
+            return Err(SealError::Expired);
+        }
+        Ok(())
+    }
+}
+
+/// Count all of the approvals.
+fn enough_seats(table: &RoundTable, m: &Manifest, approvals: &[Approval]) -> Result<(), SealError> {
+    let mut tally = Tally::default();
+    for approval in approvals {
+        tally.count(table, m, approval)?;
+    }
+    tally.enough(table)
+}
+
 /// Verify a Great Seal over a software image. The manifest must approve
-/// this exact image, be no older than `current_version` (the version the
-/// node has booted), name the node's `table`, be unexpired at `now`, and
-/// carry `threshold` distinct valid seat signatures.
+/// this exact image as `what`, be no older than `current_version` (the
+/// version the node has booted), name the node's `table`, be unexpired at
+/// `now`, and carry `threshold` distinct valid seat signatures.
 pub fn verify_image(
     table: &RoundTable,
     m: &Manifest,
+    what: Kind,
     image: &[u8; 32],
     approvals: &[Approval],
     now: u64,
     current_version: u64,
 ) -> Result<(), SealError> {
-    if m.kind != Kind::Image {
-        return Err(SealError::WrongKind);
-    }
+    m.applies(table, what, now, current_version)?;
     if &m.payload_hash != image {
         return Err(SealError::HashMismatch);
     }
-    if m.version < current_version {
-        return Err(SealError::Rollback);
-    }
-    enough_seats(table, m, approvals, now)
+    enough_seats(table, m, approvals)
 }
 
 /// Verify a Great Seal over a replacement Round Table. The new Table must
@@ -345,9 +424,7 @@ pub fn verify_table_change(
     approvals: &[Approval],
     now: u64,
 ) -> Result<(), SealError> {
-    if m.kind != Kind::Table {
-        return Err(SealError::WrongKind);
-    }
+    m.applies(current, Kind::Table, now, 0)?;
     if next.version <= current.version {
         return Err(SealError::Rollback);
     }
@@ -357,7 +434,7 @@ pub fn verify_table_change(
     if m.payload_hash != table_hash(next) {
         return Err(SealError::HashMismatch);
     }
-    enough_seats(current, m, approvals, now)
+    enough_seats(current, m, approvals)
 }
 
 #[cfg(test)]

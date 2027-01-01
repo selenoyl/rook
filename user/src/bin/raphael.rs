@@ -1,129 +1,100 @@
-//! Raphael, the healer: the angel that applies updates, and only those the
-//! Round Table sealed.
+//! Raphael, the healer: he picks the release that each program he looks after
+//! runs, and goes back if a new one doesn't work.
 //!
-//! An update is an image and the Great Seal that came with it: signatures
-//! from enough of the Table's seats, each with both an Ed25519 and an
-//! SLH-DSA key. Raphael asks the Keep for the hash of the image it holds,
-//! reads the seal, and checks that the Table sealed that hash. Only then
-//! does he swap the ward into the new image.
-//!
-//! What this rests on: the Keep measured the same bytes it loaded, so the
-//! code that was checked is the code that runs. Raphael holds only the
-//! Table's public keys, so he can recognize a seal but never make one. The
-//! Keep takes his word for it: he alone holds the Update Writ, and the Keep
-//! itself does not check seals.
-//!
-//! Not here yet: an update that arrives over the network (this one is built
-//! into the Keep's image), and a version counter that survives a reboot.
+//! How he decides is in the `remedy` crate. What it rests on: the Keep
+//! measures the same bytes it would run, so the code whose seal he checked is
+//! the code that runs. He holds only the Table's public keys, so he can
+//! recognize a seal but never make one. The Keep takes his word for it: he
+//! alone holds an Update Writ, and the Keep itself doesn't check seals.
 //!
 //! The Keep seeds his capability table at boot:
-//!   handle 0  an Update Writ for the ward
-//!   handle 1  ask the ward
+//!   handle 0  ask the Vault
+//!   handle 1  a Console Writ, for when there is no shell to speak for him
+//!   handle 2  an Update Writ for the shell
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
-use seal::bundle::{Bundle, bundle_len};
-use seal::{Approval, RoundTable, SealError, SeatApproval, verify_image};
-use user::abi::raphael::REFUSED;
+use core::fmt::{Arguments, Write};
+use remedy::{Barred, Healer, Keep, Program};
+use user::abi::console::{DARK_GRAY, LIGHT_GRAY, LIGHT_RED};
+use user::abi::{HASH_LEN, RELEASE};
+use user::console::Console;
 use user::round_table::round_table;
+use user::{TICKS_PER_SECOND, files};
 
-const UPDATE: u64 = 0;
-const WARD: u64 = 1;
-/// How long the new version has to answer.
-const PATIENCE: u64 = 5 * user::TICKS_PER_SECOND;
-
-/// The version of the ward now running; an update may not go below it.
-const RUNNING_VERSION: u64 = 1;
-/// How many approvals he reads: as many as the Table has seats.
-const MAX_APPROVALS: usize = 3;
+const VAULT: u64 = 0;
+const SCREEN: Console = Console::new(1);
+const SHELL: Program = Program {
+    name: "shell",
+    writ: 2,
+};
 
 user::program!(main);
 
 fn main(_: u64) -> ! {
-    let _ = user::log("the healer: an update has arrived for the ward");
-    match consider() {
-        Ok(()) => user::exit(0),
-        Err(why) => {
-            user::logln!("REFUSED: {why}; the ward stays as it is");
-            user::exit(REFUSED)
-        }
-    }
-}
-
-/// Check the update and apply it, or say why not.
-fn consider() -> Result<(), &'static str> {
-    let table = round_table().ok_or("the Round Table is malformed")?;
-    let image = user::measure(UPDATE).map_err(|_| "the Keep would not measure the image")?;
-
-    let mut bytes = [0u8; bundle_len(MAX_APPROVALS)];
-    let len = user::read_seal(UPDATE, &mut bytes).map_err(|_| "the seal could not be read")?;
-    let bundle = Bundle::read(&bytes[..len]).ok_or("the seal is malformed")?;
-
-    verify(&table, &bundle, &image, false).map_err(|e| match e {
-        SealError::HashMismatch => "the seal is for a different image",
-        SealError::NotEnoughSeats => "too few of the Round Table signed it",
-        SealError::Rollback => "it is older than what is running",
-        SealError::Expired => "its seal has expired",
-        _ => "its seal does not verify",
-    })?;
-    let _ = user::log("the Round Table sealed this very image (Ed25519 + SLH-DSA, 2 of 3 seats)");
-
-    // A check that always said yes would look just like that. So make sure
-    // the same seal with one bit changed is refused.
-    if verify(&table, &bundle, &image, true).is_ok() {
-        return Err("a forged seal passed too, so the check is worthless");
-    }
-    let _ = user::log("the same seal with one bit changed is refused");
-
-    user::update(UPDATE, 0).map_err(|_| "the Keep would not apply it")?;
-    let _ = user::log("update applied; the ward comes up anew");
-
-    // The new version should answer where the old one was listening.
-    for question in 1..=2 {
-        let mut answer = [0u8; 1];
-        match user::ask(WARD, &[question], &mut answer, PATIENCE) {
-            Ok(1) if answer == [question] => {}
-            _ => return Err("the new version doesn't answer"),
-        }
-    }
-    Ok(())
-}
-
-/// Verify a seal over the image with hash `image`; if `forge`, with one bit
-/// of each signature changed first.
-fn verify(
-    table: &RoundTable,
-    bundle: &Bundle,
-    image: &[u8; 32],
-    forge: bool,
-) -> Result<(), SealError> {
-    let mut sigs: [Option<(usize, SeatApproval)>; MAX_APPROVALS] = [const { None }; _];
-    let mut count = 0;
-    for (slot, (seat, mut sig)) in sigs.iter_mut().zip(bundle.approvals()) {
-        if forge {
-            sig.slhdsa_sig[0] ^= 1;
-        }
-        *slot = Some((seat, sig));
-        count += 1;
-    }
-    let Some((_, spare)) = &sigs[0] else {
-        return Err(SealError::NotEnoughSeats);
+    let Some(table) = round_table() else {
+        let _ = user::log("the Round Table is malformed");
+        user::exit(1)
     };
-    let approvals: [Approval; MAX_APPROVALS] = core::array::from_fn(|i| match &sigs[i] {
-        Some((seat, sig)) => Approval { seat: *seat, sig },
-        None => Approval {
-            seat: 0,
-            sig: spare,
-        },
-    });
-    verify_image(
+    // Most often there is no wait. If there is, a person should know why
+    // the screen is empty.
+    if !files::answers(VAULT, 2 * TICKS_PER_SECOND) {
+        SCREEN.colored(DARK_GRAY, "Waiting for the disk...\n");
+    }
+    let healer = Healer {
+        files: files::through(VAULT),
+        keep: Hands,
         table,
-        &bundle.manifest,
-        image,
-        &approvals[..count],
-        user::now(),
-        RUNNING_VERSION,
-    )
+    };
+    if let Err(Barred { oldest }) = healer.raise(SHELL) {
+        user::logln!("shell: {RELEASE} is too old to start, as {oldest} has run here");
+        SCREEN.colored(LIGHT_RED, "This Rook is too old to start here.\n");
+        SCREEN.color(LIGHT_GRAY);
+        let _ = writeln!(
+            { SCREEN },
+            "Rook {oldest} has run on this machine, and Rook never goes back to an\n\
+             older release, as that would bring back its holes. This is {RELEASE}.\n\
+             Start the machine with Rook {oldest} or a newer one."
+        );
+    }
+    user::exit(0)
+}
+
+/// What he does, he does through the Keep.
+struct Hands;
+
+impl Keep for Hands {
+    fn watch(&self, writ: u64) -> u64 {
+        user::watch(writ).unwrap_or(0)
+    }
+
+    fn start(&self, writ: u64) -> bool {
+        user::restart(writ, 0).is_ok()
+    }
+
+    fn stage(&self, writ: u64, offset: u64, part: &[u8]) -> bool {
+        user::stage(writ, offset, part).is_ok()
+    }
+
+    fn measure(&self, writ: u64) -> Option<[u8; HASH_LEN]> {
+        user::measure(writ).ok()
+    }
+
+    fn swap(&self, writ: u64, news: u64) -> bool {
+        user::update(writ, news).is_ok()
+    }
+
+    fn now(&self) -> u64 {
+        user::now()
+    }
+
+    fn wait(&self) {
+        let _ = user::sleep(2);
+    }
+
+    fn log(&self, line: Arguments) {
+        let _ = user::logf(line);
+    }
 }

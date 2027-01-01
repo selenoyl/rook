@@ -153,14 +153,15 @@ pub fn remove(name: &str) {
     }
 }
 
-/// Say what the disk holds.
+/// Say what the disk holds. What the angels keep there isn't counted.
 pub fn disk() {
-    match VAULT.info() {
+    let mut count = 0;
+    let listed = VAULT.list(Area::Home, |_| count += 1);
+    match listed.and_then(|()| VAULT.info()) {
         Ok(info) => {
             say!(
-                "The Vault holds {} {}. {} of {} are free.",
-                info.files,
-                if info.files == 1 { "file" } else { "files" },
+                "You have {count} {} in the Vault. {} of {} are free.",
+                if count == 1 { "file" } else { "files" },
                 Size(info.free),
                 Size(info.capacity)
             );

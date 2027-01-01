@@ -6,7 +6,7 @@ edition.workspace = true
 publish = false
 
 [lib]
-test = false
+test = true
 bench = false
 
 [lints]

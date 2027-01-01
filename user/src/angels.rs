@@ -27,7 +27,12 @@ pub enum State {
     Done,
     /// Down, and resting before Michael starts it again.
     Fallen,
+    /// Not started: Raphael hasn't picked a version for it, or found none
+    /// that may run.
+    Held,
 }
+
+const STATES: [State; 4] = [State::Standing, State::Done, State::Fallen, State::Held];
 
 /// One angel, as Michael sees it.
 #[derive(Clone, Copy)]
@@ -61,11 +66,7 @@ impl Angel {
     pub fn write(&self, out: &mut [u8]) {
         out[..TEXT].copy_from_slice(&self.name);
         out[TEXT..2 * TEXT].copy_from_slice(&self.role);
-        out[2 * TEXT] = match self.state {
-            State::Standing => 0,
-            State::Done => 1,
-            State::Fallen => 2,
-        };
+        out[2 * TEXT] = self.state as u8;
         out[2 * TEXT + 1] = self.falls;
     }
 
@@ -74,12 +75,7 @@ impl Angel {
         Some(Angel {
             name: part(0),
             role: part(TEXT),
-            state: match record[2 * TEXT] {
-                0 => State::Standing,
-                1 => State::Done,
-                2 => State::Fallen,
-                _ => return None,
-            },
+            state: *STATES.get(usize::from(record[2 * TEXT]))?,
             falls: record[2 * TEXT + 1],
         })
     }

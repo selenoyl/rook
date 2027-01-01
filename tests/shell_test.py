@@ -11,7 +11,8 @@ VGA text mode (--text, for a kernel) it reads the text buffer. --vga picks
 another of QEMU's display adapters, and --save saves the start page, which
 needs Pillow.
 
-The disks are made with vault/examples/mkvault.rs, which `make` builds first.
+The disks are made with vault/examples/mkvault.rs, and hold updates from
+`make updates`. `make` builds both first.
 """
 import argparse
 import os
@@ -30,6 +31,13 @@ STEP_TIMEOUT = 15
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 ASSETS = os.path.join(ROOT, "keep/assets")
 MKVAULT = os.path.join(ROOT, "target/x86_64-unknown-linux-gnu/release/examples/mkvault")
+UPDATES = os.path.join(ROOT, "build/updates")
+
+# The release that the boot image holds, and the one `make updates` makes.
+RELEASE = re.search(r'^version = "(.*)"', open(os.path.join(ROOT, "Cargo.toml")).read(), re.M)[1]
+NEXT = "99.0.0"
+# How long Raphael gives a new release to check in, and some time to boot.
+TRIAL_TIMEOUT = 30
 
 # The graphics screen: see keep/src/screen.rs and tools/screen_art.py.
 FIELD, GOLD = (0x15, 0x17, 0x1B), (0xF2, 0xC2, 0x30)
@@ -48,6 +56,7 @@ class Machine:
         self.iso = args.image.endswith(".iso")
         self.cols = TEXT_COLS if self.text else COLS
         self.letters = letters()
+        self.rows = {}
         self.work = tempfile.mkdtemp(prefix="rook-shell-")
         self.dump = os.path.join(self.work, "screen.ppm")
         self.serial_log = os.path.join(self.work, "serial.log")
@@ -119,17 +128,24 @@ class Machine:
 
     def read_row(self, pixels, row):
         """The text in a row of cells, with "#" for anything but a letter."""
-        text = ""
-        for col in range(COLS):
-            cell = b"".join(
-                pixels[at:at + CELL_W * 3] for at in
-                (((TOP + row * CELL_H + y) * WIDTH + LEFT + col * CELL_W) * 3 for y in range(CELL_H)))
-            # The cursor is a gold line under a cell, over whatever is there.
-            under = cell[-2 * CELL_W * 3:]
-            if under == bytes(GOLD) * (2 * CELL_W):
-                cell = cell[:-len(under)] + bytes(FIELD) * (2 * CELL_W)
-            text += self.letter(strokes(cell))
-        return text.rstrip()
+        line = WIDTH * 3
+        top = (TOP + row * CELL_H) * line
+        strip = pixels[top:top + CELL_H * line]
+        # Most rows look just as they did last time.
+        before, text = self.rows.get(row, (None, None))
+        if strip != before:
+            text = ""
+            for col in range(COLS):
+                left = (LEFT + col * CELL_W) * 3
+                cell = b"".join(strip[at:at + CELL_W * 3] for at in range(left, CELL_H * line, line))
+                # The cursor is a gold line under a cell, over whatever is there.
+                under = cell[-2 * CELL_W * 3:]
+                if under == bytes(GOLD) * (2 * CELL_W):
+                    cell = cell[:-len(under)] + bytes(FIELD) * (2 * CELL_W)
+                text += self.letter(strokes(cell))
+            text = text.rstrip()
+            self.rows[row] = strip, text
+        return text
 
     def letter(self, shape):
         """The letter with these strokes, or "#". In some colors a pixel or two come out differently."""
@@ -253,12 +269,25 @@ class Bench:
         self.work = tempfile.mkdtemp(prefix="rook-disks-")
         self.disk = os.path.join(self.work, "disk.img")
 
-    def boot(self, disk=True):
-        """Cut the power and start again. Returns the machine and whether the shell came up."""
+    def boot(self, disk=True, until=None, timeout=BOOT_TIMEOUT):
+        """Cut the power and start again. Returns the machine, and whether the shell came up, or `until` was true."""
         if self.machine:
             self.machine.stop()
         m = self.machine = Machine(self.args, self.disk if disk else None)
-        return m, m.wait_for(only_a_prompt(m), BOOT_TIMEOUT)
+        return m, m.wait_for(until or only_a_prompt(m), timeout)
+
+    def make_vault(self, *contents):
+        """Start over with a new disk. `contents` are AREA/NAME=FILE."""
+        subprocess.run([MKVAULT, self.disk, *contents], check=True, stdout=subprocess.DEVNULL)
+
+    def change_disk(self, after, offset):
+        """Change the byte of the disk that comes `offset` bytes after the start of `after`."""
+        with open(self.disk, "r+b") as f:
+            at = f.read().index(after) + offset
+            f.seek(at)
+            byte = f.read(1)[0]
+            f.seek(at)
+            f.write(bytes([byte ^ 1]))
 
     def clean_up(self):
         if self.machine:
@@ -338,7 +367,8 @@ def files(bench):
     yield "but not twice", m.ask("format\n", "the disk is a Vault already")
     yield "a file is written from the lines typed", m.ask("write notes\nFeed the rook.\n\nRaise the bridge.\n.\n", "notes, 34 bytes")
     yield "or from the same line", m.ask("write a.draft one line\n", "a.draft, 9 bytes")
-    m.ask("write notes\nsomething else\n", "something else")
+    m.type("clear\nwrite notes\nsomething else\n")
+    m.wait_for(shows("something else"))
     m.press("ctrl-c")
     yield "Ctrl-C drops the text", m.wait_for(answers("^C"))
     yield "a file that isn't there is missed", m.ask("read castle\n", "castle: there is no such file")
@@ -349,7 +379,7 @@ def files(bench):
     yield "the shell comes up after a power cut", up
     yield "the files are as they were", m.ask("read notes\n", "Raise the bridge.") and [
         line for line in m.screen() if line][1:-1] == ["Feed the rook.", "Raise the bridge."]
-    yield "and the deleted one stays gone", m.ask("disk\n", "The Vault holds 1 file.")
+    yield "and the deleted one stays gone", m.ask("disk\n", "You have 1 file in the Vault.")
 
 
 def other_disks(bench):
@@ -358,7 +388,7 @@ def other_disks(bench):
     text = os.path.join(bench.work, "text")
     with open(text, "w") as f:
         f.write("\n".join(lines) + "\n\x1b[31m\x0cnot text")
-    subprocess.run([MKVAULT, bench.disk, f"home/long={text}"], check=True, stdout=subprocess.DEVNULL)
+    bench.make_vault(f"home/long={text}")
     m, up = bench.boot()
     yield "a Vault made on another computer opens", up and m.ask("read motd\n", "The Keep holds.")
 
@@ -392,6 +422,36 @@ def other_disks(bench):
     yield "and it is as it was, to the last byte", open(bench.disk, "rb").read() == foreign
 
 
+def updates(bench):
+    """Raphael prefers a newer shell on the disk, and never goes below one that worked."""
+    newer = "releases/shell=" + os.path.join(UPDATES, "shell")
+    magic, last = b"ROOKPKG1", os.path.getsize(os.path.join(UPDATES, "shell")) - 1
+    bench.make_vault(newer)
+    m, up = bench.boot()
+    yield "a newer shell on the disk starts in place of the built-in one", up and m.ask("about\n", f"Rook {NEXT}")
+    m, up = bench.boot()
+    yield "and it does so again after a power cut", up and m.ask("about\n", f"Rook {NEXT}")
+    m.stop()
+    bench.change_disk(magic, last)
+    m, refused = bench.boot(until=shows("This Rook is too old to start here."))
+    yield "with one bit of it changed, nothing starts: the built-in one is too old now", refused and m.wait_for(
+        shows(f"Rook {NEXT} has run on this machine"))
+
+    bench.make_vault(newer)
+    bench.change_disk(magic, last)
+    m, up = bench.boot()
+    yield "on a new machine the built-in one starts instead", up and m.ask("about\n", f"Rook {RELEASE}")
+
+
+def silent_update(bench):
+    """A newer shell that starts, and then does nothing."""
+    bench.make_vault("releases/shell=" + os.path.join(UPDATES, "silent"))
+    m, up = bench.boot(until=answers(f"Raphael went back to release {RELEASE}."), timeout=TRIAL_TIMEOUT)
+    yield "a newer shell that never checks in makes way for the built-in one", up and m.ask("about\n", f"Rook {RELEASE}")
+    m, up = bench.boot()
+    yield "and isn't tried again", up
+
+
 def save_screen(m, path):
     from PIL import Image
     ppm = os.path.splitext(path)[0] + ".ppm"
@@ -423,7 +483,7 @@ def main():
             bench.clean_up()
 
     with ThreadPoolExecutor() as pool:
-        results = list(pool.map(run, [commands, typing, files, other_disks]))
+        results = list(pool.map(run, [commands, typing, files, other_disks, updates, silent_update]))
     for out, _ in results:
         print("\n".join(out))
     passed = sum(line.startswith("ok") for out, _ in results for line in out)

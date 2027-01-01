@@ -17,8 +17,27 @@
 //! in the task's capability table. A task names a Writ by a small handle
 //! (its index in that table); it can't make one up.
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
+
+mod release;
+
+pub use release::Release;
+
+/// The version of this interface: the calls below, and what the services say
+/// to each other. An update names the one it was built for, and runs on no
+/// other.
+pub const INTERFACE: u32 = 1;
+
+/// The release this was built as. The tests build newer ones by setting
+/// `ROOK_RELEASE`.
+pub const RELEASE: Release = match Release::parse(match option_env!("ROOK_RELEASE") {
+    Some(release) => release,
+    None => env!("CARGO_PKG_VERSION"),
+}) {
+    Some(release) => release,
+    None => panic!("a release is three numbers, like 0.10.1"),
+};
 
 /// The interrupt vector for system calls.
 pub const VECTOR: u8 = 0x80;
@@ -55,8 +74,8 @@ pub mod call {
     /// if the asker has given up, the result is `Gone`. Needs no Writ, as
     /// only a listener has a question to answer.
     pub const ANSWER: u64 = 7;
-    /// WATCH(handle): ask after the task a Restart Writ at `handle` names.
-    /// Returns its status (see `status`).
+    /// WATCH(handle): ask after the task that a Restart or Update Writ at
+    /// `handle` names. Returns its status (see `status`).
     pub const WATCH: u64 = 8;
     /// Read one byte from a device register: `(handle, port)`. Returns the
     /// byte. Needs an I/O Writ whose range covers `port`.
@@ -73,13 +92,15 @@ pub mod call {
     /// Fill a buffer with cryptographically-random bytes: `(address,
     /// length)`. Needs no Writ; randomness is safe for any task to ask for.
     pub const RANDOM: u64 = 13;
-    /// RESTART(handle, falls): start the task a Restart Writ at `handle`
-    /// names again, with its memory as new. It must have ended. It gets the
-    /// role it was first started with, and `falls` (see `arg`).
+    /// RESTART(handle, falls): start the task that a Restart or Update Writ
+    /// at `handle` names, with its memory as new. It must have ended, or not
+    /// have started yet. It gets its role, and `falls` (see `arg`).
     pub const RESTART: u64 = 14;
-    /// UPDATE(handle, arg): live-update the task an Update Writ at `handle`
-    /// names, swapping it into its second (B) image and starting it with
-    /// `arg`. Needs that Writ. Raphael calls it once a Great Seal verifies.
+    /// UPDATE(handle, news): have the task that an Update Writ at `handle`
+    /// names run the image on its other side, whatever it is doing now, with
+    /// its memory as new. It gets its role, and `news` (see `arg`). Once more
+    /// takes it back to what it ran before. If the image can't run, the
+    /// result is `BadArgument` and the task is left alone.
     pub const UPDATE: u64 = 15;
     /// PRINT(handle, address, length): write text on the screen at the
     /// cursor (see `console`), and return the screen's size in characters:
@@ -87,13 +108,21 @@ pub mod call {
     /// Writ, so only the task the Keep gave the screen to can put words on
     /// it.
     pub const PRINT: u64 = 16;
-    /// READ_SEAL(handle, offset, address, length): copy part of the Great
-    /// Seal that came with the update an Update Writ at `handle` names.
-    /// Returns how many bytes it copied, 0 past the end.
-    pub const READ_SEAL: u64 = 17;
-    /// MEASURE(handle, address): write the SHA3-256 hash of the very image
-    /// an Update Writ at `handle` would swap in, 32 bytes, to `address`.
+    /// READ(handle, offset, address, length): copy part of the file that a
+    /// File Writ at `handle` names, which came with the boot image. Returns
+    /// how many bytes it copied, 0 past the end.
+    pub const READ: u64 = 17;
+    /// MEASURE(handle, address): write the SHA3-256 hash of the image on the
+    /// other side of the task that an Update Writ at `handle` names, 32
+    /// bytes, to `address`. That is the very image UPDATE would run.
     pub const MEASURE: u64 = 18;
+    /// STAGE(handle, offset, address, length): put part of an image on the
+    /// other side of the task that an Update Writ at `handle` names. The
+    /// parts come in order; the one at offset 0 starts over.
+    pub const STAGE: u64 = 19;
+    /// CHECK_IN(release): say that this task is up and working, and which
+    /// release it is. Whoever watches it can see that.
+    pub const CHECK_IN: u64 = 20;
 }
 
 /// What the text console makes of the bytes PRINT sends it. Printable
@@ -118,8 +147,10 @@ pub mod console {
     pub const WHITE: u8 = 0xf;
 }
 
-/// The most bytes one `READ_SEAL` call copies, bounding the Keep's buffer.
-pub const MAX_READ_SEAL: u64 = 512;
+/// The most bytes one `READ` or `STAGE` call copies.
+pub const MAX_PART: u64 = 8192;
+/// The longest image `STAGE` takes.
+pub const MAX_IMAGE: u64 = 512 * 1024;
 /// The length of the hash `MEASURE` writes.
 pub const HASH_LEN: usize = 32;
 
@@ -183,23 +214,24 @@ pub fn result(raw: u64) -> Result<u64, Option<Error>> {
     })
 }
 
-/// How a watched task is doing, as WATCH returns it: a kind in the high
-/// 32 bits and, for an exited task, its code in the low 32.
+/// How a watched task is doing, as WATCH returns it: a kind in the high 32
+/// bits, and in the low 32 what goes with it.
 pub mod status {
+    /// With the release it checked in as, or 0 if it hasn't.
     pub const ALIVE: u64 = 0;
+    /// With its exit code.
     pub const EXITED: u64 = 1;
     pub const FAULTED: u64 = 2;
+    /// It hasn't started: whoever may update it picks what it runs.
+    pub const HELD: u64 = 3;
 
-    /// Pack a kind and code into a status word.
-    pub const fn encode(kind: u64, code: u64) -> u64 {
-        kind << 32 | (code & 0xffff_ffff)
+    pub const fn encode(kind: u64, detail: u64) -> u64 {
+        kind << 32 | (detail & 0xffff_ffff)
     }
-    /// The kind of a status word (`ALIVE`, `EXITED`, `FAULTED`).
     pub const fn kind(status: u64) -> u64 {
         status >> 32
     }
-    /// The exit code in a status word.
-    pub const fn code(status: u64) -> u64 {
+    pub const fn detail(status: u64) -> u64 {
         status & 0xffff_ffff
     }
 }
@@ -213,17 +245,26 @@ pub mod badge {
     pub const CHECK: u64 = 4;
 }
 
-/// The one argument a program starts with: its role in the low byte, and
-/// above that how many times it has fallen and been started again.
+/// The one argument a program starts with: its role in the low byte, above
+/// that news for it in another, and then how many times it has fallen and
+/// been started again.
 pub mod arg {
-    pub const fn new(role: u64, falls: u64) -> u64 {
-        falls << 8 | role & 0xff
+    /// It is a newer version than ran before.
+    pub const UPDATED: u64 = 1;
+    /// A newer version didn't work, so this one is back.
+    pub const BACK: u64 = 2;
+
+    pub const fn new(role: u64, news: u64, falls: u64) -> u64 {
+        falls << 16 | (news & 0xff) << 8 | role & 0xff
     }
     pub const fn role(arg: u64) -> u64 {
         arg & 0xff
     }
+    pub const fn news(arg: u64) -> u64 {
+        arg >> 8 & 0xff
+    }
     pub const fn falls(arg: u64) -> u64 {
-        arg >> 8
+        arg >> 16
     }
 }
 
@@ -238,9 +279,9 @@ pub mod check {
     /// Crash the first time. Started again after that, log a marker in
     /// `.data` that shows its memory is as new, and exit with 0.
     pub const FALL_ONCE: u64 = 2;
-    /// The ward of the live-update test: wait on an endpoint to be updated.
-    /// Its next version is a different program, `ward`.
-    pub const WARD: u64 = 3;
+    /// Ask the peer something it won't answer, and exit with 0 once it is
+    /// gone.
+    pub const LEFT_WAITING: u64 = 3;
     /// Like `CALLS`, but skip the parts that need real devices, so that it
     /// runs on a machine that has none of them.
     pub const CONSOLE: u64 = 4;
@@ -260,10 +301,4 @@ pub mod gabriel {
     /// Dial another Rook over a point-to-point link: the Drawbridge
     /// initiator, then a Courier exchange.
     pub const CLIENT: u64 = 2;
-}
-
-/// Exit codes of `raphael`, who applies updates.
-pub mod raphael {
-    /// The update was not sealed by the Round Table, so it was not applied.
-    pub const REFUSED: u64 = 2;
 }

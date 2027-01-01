@@ -10,16 +10,19 @@
 //!   handle 0  ask Michael
 //!   handle 1  ask the Vault
 //!   handle 2  ask the peer, another copy of this program
+//!   handle 3  an Update Writ for the peer
+//!   handle 4  a Restart Writ for a third copy, which the peer leaves waiting
+//!   handle 5  read the ward's image, to swap the peer for
 //!
-//! The peer, and the ward of the live-update test, hold one Writ:
-//!   handle 0  listen
+//! The peer's one Writ is to listen at handle 0, and the third copy's to ask
+//! the peer, at handle 0 too.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use user::abi::{MAX_LOG, MAX_MESSAGE, arg, call, check};
+use user::abi::{MAX_IMAGE, MAX_LOG, MAX_MESSAGE, MAX_PART, RELEASE, arg, call, check, status};
 use user::angels::{self, MAX_LIST, State, angels};
 use user::console::Console;
 use user::files::{self, Area, Name, PART};
@@ -28,10 +31,14 @@ use user::{Error, FOREVER, Refused};
 const MICHAEL: u64 = 0;
 const VAULT: u64 = 1;
 const PEER: u64 = 2;
+const UPDATE: u64 = 3;
+const LEFT: u64 = 4;
+const WARD: u64 = 5;
 /// A handle the Keep put no Writ at.
 const NO_WRIT: u64 = 7;
-/// Where the peer and the ward listen.
+/// Where the peer listens, and where the third copy asks it.
 const ASKED: u64 = 0;
+const ASKS_PEER: u64 = 0;
 
 /// Where the Keep's image starts: memory no user task may touch.
 const KEEP_IMAGE: u64 = 0xFFFF_FFFF_8000_0000;
@@ -47,8 +54,11 @@ fn main(arg: u64) -> ! {
             user::sys::crash();
         }
         check::FALL_ONCE => fall_once(arg::falls(arg)),
-        check::WARD => old_ward(),
         check::PEER => peer(),
+        check::LEFT_WAITING => {
+            let answer = user::ask(ASKS_PEER, &[peer_does::HOLD], &mut [0; 8], FOREVER);
+            user::exit(if refused(answer, Error::Gone) { 0 } else { 1 })
+        }
         _ => {}
     }
     match run_checks(role != check::CONSOLE) {
@@ -79,16 +89,6 @@ fn fall_once(falls: u64) -> ! {
     user::exit(0)
 }
 
-/// The first version of the ward in the live-update test. It listens, but
-/// Raphael asks nothing until he has swapped the ward for its next version,
-/// `ward`. So hearing anything here means the update didn't happen.
-fn old_ward() -> ! {
-    let _ = user::log("version 1 running, standing by for an update");
-    let _ = user::listen(ASKED, &mut [0; 8], FOREVER);
-    let _ = user::log("version 1 is still running after the update");
-    user::exit(1)
-}
-
 fn expect(ok: bool, what: &'static str) -> Result<(), &'static str> {
     if ok { Ok(()) } else { Err(what) }
 }
@@ -106,6 +106,7 @@ fn run_checks(devices: bool) -> Result<(), &'static str> {
     cryptography()?;
     writs()?;
     messages()?;
+    updates()?;
     supervisor(devices)?;
     if devices {
         vault()?;
@@ -214,11 +215,18 @@ fn writs() -> Result<(), &'static str> {
         no(user::restart(NO_WRIT, 0)),
         "restarting without a Restart Writ is refused",
     )?;
+    // A Restart Writ is for the same program once more, and no other.
+    for writ in [NO_WRIT, LEFT] {
+        expect(
+            no(user::update(writ, 0))
+                && no(user::stage(writ, 0, b"new code"))
+                && no(user::measure(writ).map(drop)),
+            "updating without an Update Writ is refused",
+        )?;
+    }
     expect(
-        no(user::update(NO_WRIT, 0))
-            && no(user::measure(NO_WRIT).map(drop))
-            && no(user::read_seal(NO_WRIT, &mut [0; 16]).map(drop)),
-        "updating without an Update Writ is refused",
+        no(user::read(NO_WRIT, 0, &mut [0; 8]).map(drop)),
+        "reading a file without a Writ for it is refused",
     )?;
     // A person might believe what the screen says.
     expect(
@@ -244,6 +252,8 @@ mod peer_does {
     pub const STRAY_ANSWER: u8 = 4;
     /// Exit without an answer.
     pub const LEAVE: u8 = 5;
+    /// Check in, and then keep the asker waiting for good.
+    pub const HOLD: u8 = 6;
 }
 const LATE: u64 = 20;
 const SHORT: &[u8] = b"in short";
@@ -275,6 +285,12 @@ fn peer() -> ! {
                     && user::answer(SHORT).is_ok()
             }
             Some((&mut peer_does::LEAVE, _)) => break true,
+            Some((&mut peer_does::HOLD, _)) => {
+                let _ = user::check_in();
+                loop {
+                    let _ = user::sleep(user::TICKS_PER_SECOND);
+                }
+            }
             _ => false,
         };
         if !as_expected {
@@ -290,6 +306,7 @@ fn peer() -> ! {
 fn messages() -> Result<(), &'static str> {
     const SOON: u64 = 2 * user::TICKS_PER_SECOND;
     let mut answer = [0u8; LONGEST];
+    expect(user::restart(UPDATE, 0).is_ok(), "the peer starts")?;
 
     // As long as they come. The stack sets where these buffers lie, so they
     // cross pages at different places.
@@ -392,6 +409,138 @@ fn messages() -> Result<(), &'static str> {
     )?;
     let _ = user::log("messages: up to 8 KiB arrive whole, and no wait outlasts its limit");
     Ok(())
+}
+
+/// Look every tick, for a while, until `done`.
+fn soon(mut done: impl FnMut() -> bool) -> bool {
+    (0..5 * user::TICKS_PER_SECOND).any(|_| done() || user::sleep(1).is_err())
+}
+
+/// Update the peer while it runs, and take it back, as Raphael would.
+fn updates() -> Result<(), &'static str> {
+    const ALIVE: u64 = status::encode(status::ALIVE, 0);
+    const DONE: u64 = status::encode(status::EXITED, 0);
+    const CHECKED_IN: u64 = status::encode(status::ALIVE, RELEASE.0);
+    let bad = |result: Result<(), Refused>| refused(result, Error::BadArgument);
+    // The ward answers with the news it was started with, and the peer with
+    // the question backwards.
+    let heard = |question: &[u8], want: &[u8]| {
+        let mut answer = [0u8; 8];
+        let soon = 2 * user::TICKS_PER_SECOND;
+        user::ask(PEER, question, &mut answer, soon) == Ok(want.len()) && answer.starts_with(want)
+    };
+
+    // It left at the end of `messages`.
+    expect(
+        user::watch(UPDATE) == Ok(DONE),
+        "a task that ended is seen to have",
+    )?;
+    expect(
+        user::restart(UPDATE, 0).is_ok() && user::watch(UPDATE) == Ok(ALIVE),
+        "it starts again",
+    )?;
+    expect(bad(user::restart(UPDATE, 0)), "but not while it is alive")?;
+
+    // The third copy asks the peer something, and waits.
+    expect(
+        user::watch(LEFT) == Ok(status::encode(status::HELD, 0)),
+        "a task that hasn't started is seen not to have",
+    )?;
+    expect(user::restart(LEFT, 0).is_ok(), "it starts")?;
+    expect(
+        soon(|| user::watch(UPDATE) == Ok(CHECKED_IN)),
+        "a task that checks in is seen to have",
+    )?;
+
+    expect(
+        user::stage(UPDATE, 0, b"not a program").is_ok() && bad(user::update(UPDATE, 0)),
+        "an image that won't load is refused",
+    )?;
+    expect(
+        user::watch(UPDATE) == Ok(CHECKED_IN),
+        "the task it was for runs on as before",
+    )?;
+    stage_ward()?;
+    expect(
+        user::update(UPDATE, arg::UPDATED).is_ok() && user::watch(UPDATE) == Ok(ALIVE),
+        "the ward takes the peer's place, and hasn't checked in",
+    )?;
+    expect(
+        heard(&[0], &[arg::UPDATED as u8]),
+        "the ward answers where the peer did",
+    )?;
+    expect(
+        soon(|| user::watch(LEFT) == Ok(DONE)),
+        "whoever waited for the peer hears that it is gone",
+    )?;
+    expect(
+        user::update(UPDATE, arg::BACK).is_ok() && heard(&[peer_does::REVERSE, 1, 2], &[2, 1]),
+        "the peer comes back",
+    )?;
+
+    // Once more, and then an update of that, over the peer.
+    expect(
+        user::update(UPDATE, 7).is_ok() && heard(&[0], &[7]),
+        "the ward takes its place again",
+    )?;
+    stage_ward()?;
+    expect(
+        user::update(UPDATE, 8).is_ok() && heard(&[0], &[8]),
+        "a new image takes the peer's side",
+    )?;
+
+    // As much as there is room for, and no more.
+    let part = [0; MAX_PART as usize];
+    for offset in (0..MAX_IMAGE).step_by(part.len()) {
+        expect(
+            user::stage(UPDATE, offset, &part).is_ok(),
+            "staging as large an image as may be",
+        )?;
+    }
+    expect(
+        refused(user::stage(UPDATE, MAX_IMAGE, &[0]), Error::TooLong),
+        "an overlong image is refused",
+    )?;
+    let _ = user::log("updates: a running task was swapped for another, and brought back");
+    Ok(())
+}
+
+/// Put the ward's image on the peer's other side, in parts.
+fn stage_ward() -> Result<(), &'static str> {
+    let mut part = [0u8; MAX_PART as usize + 1];
+    let (mut length, mut hash) = (0, crypto::Sha3_256::new());
+    loop {
+        let got = user::read(WARD, length, &mut part[..1000]).map_err(|_| "reading the ward")?;
+        if got == 0 {
+            break;
+        }
+        expect(
+            refused(
+                user::stage(UPDATE, length + 1, &part[..got]),
+                Error::BadArgument,
+            ),
+            "a part that isn't the next one is refused",
+        )?;
+        expect(
+            user::stage(UPDATE, length, &part[..got]).is_ok(),
+            "staging an image",
+        )?;
+        hash.update(&part[..got]);
+        length += got as u64;
+    }
+    expect(
+        refused(user::stage(UPDATE, length, &part), Error::TooLong),
+        "an overlong part is refused",
+    )?;
+    let stray = [UPDATE, length, KEEP_IMAGE, 8];
+    expect(
+        refused(user::call(call::STAGE, stray), Error::BadAddress),
+        "a part from the Keep's memory is refused",
+    )?;
+    expect(
+        user::measure(UPDATE) == Ok(hash.finalize()),
+        "the Keep's hash is of what was staged",
+    )
 }
 
 /// Michael says who stands watch.

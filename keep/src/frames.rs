@@ -5,6 +5,9 @@
 //! never frees: the Keep sets its memory aside during boot and then seals
 //! the allocator, so it allocates nothing after boot. What is left will be
 //! handed to user space as a whole.
+//!
+//! What a user task runs in comes out of a pool set aside for it, which is
+//! filled again each time the task starts afresh.
 
 #![forbid(unsafe_code)]
 
@@ -105,6 +108,25 @@ impl Frames {
         None
     }
 
+    /// Set aside `count` frames in a row, to use over and over.
+    pub fn set_aside(&mut self, count: u64) -> Option<Pool> {
+        let mut start = self.alloc()?;
+        let mut end = start + FRAME;
+        while end - start < count * FRAME {
+            let frame = self.alloc()?;
+            if frame != end {
+                // A gap in the memory. What came before it is too short.
+                start = frame;
+            }
+            end = frame + FRAME;
+        }
+        Some(Pool {
+            start,
+            end,
+            next: start,
+        })
+    }
+
     /// Stop handing out frames, for good.
     pub fn seal(&mut self) {
         self.sealed = true;
@@ -140,5 +162,30 @@ impl Frames {
 impl FrameSource for Frames {
     fn frame(&mut self) -> Option<u64> {
         self.alloc()
+    }
+}
+
+/// Frames set aside for one purpose, `start..end`.
+pub struct Pool {
+    start: u64,
+    end: u64,
+    next: u64,
+}
+
+impl Pool {
+    /// Hand out the same frames once more. Whoever got them last must be
+    /// done with them.
+    pub fn refill(&mut self) {
+        self.next = self.start;
+    }
+}
+
+impl FrameSource for Pool {
+    fn frame(&mut self) -> Option<u64> {
+        let frame = self.next;
+        (frame < self.end).then(|| {
+            self.next += FRAME;
+            frame
+        })
     }
 }

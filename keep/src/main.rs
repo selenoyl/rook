@@ -3,12 +3,11 @@
 //! Boot: `arch::boot` brings the CPU into 64-bit mode in the higher half
 //! and calls `keep_main`, which moves the legacy interrupt controllers
 //! out of the way, installs the GDT and IDT, checks that traps come back,
-//! replaces the boot page tables with the Keep's own, loads the first
-//! user programs, raises the walls between ring 0 and ring 3, and starts
-//! the timer. Then the boot thread becomes the idle task and the
+//! replaces the boot page tables with the Keep's own, gives the user
+//! programs their posts, raises the walls between ring 0 and ring 3, and
+//! starts the timer. Then the boot thread becomes the idle task and the
 //! scheduler runs everything else, in ring 3. What that is depends on the
-//! command line: the self-check with its services, the shell, the network
-//! demo, or one of the tests.
+//! command line (see `muster`).
 
 #![no_std]
 #![no_main]
@@ -23,7 +22,9 @@ mod arch;
 mod banner;
 mod bootinfo;
 mod frames;
+mod garrison;
 mod memory;
+mod muster;
 mod programs;
 mod random;
 mod sched;
@@ -35,39 +36,8 @@ mod user;
 use bootinfo::BootInfo;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use frames::{Frames, Range};
-use sched::{Outcome, RestartRecipe, UpdateRecipe, Writ};
-
-/// Where each service listens: Michael, the Vault, the ward of the
-/// live-update test, and the other side of the message checks.
-const MICHAEL_EP: usize = 0;
-const VAULT_EP: usize = 1;
-const WARD_EP: usize = 2;
-const PEER_EP: usize = 3;
-
-/// Michael's handles: where he listens, and then a Restart Writ for each
-/// angel on his roster (`ROSTER` in user/src/angels.rs).
-const MICHAEL_LISTENS: Writ = Writ::Listen {
-    endpoint: MICHAEL_EP,
-};
-const VAULT_POST: usize = 1;
-const GABRIEL_POST: usize = 3;
-const SHELL_POST: usize = 4;
-const CHECK_POST: usize = 5;
-
-/// The primary ATA bus's I/O ports (0x1F0..0x1F8), which the Vault's I/O
-/// Writ covers so the storage service can drive the disk from ring 3.
-const ATA_IO_BASE: u16 = 0x1F0;
-const ATA_IO_COUNT: u16 = 8;
-
-/// The NE2000 network card's I/O ports (0x300..0x320), which Gabriel's I/O
-/// Writ covers so the messenger can drive the card from ring 3.
-const NIC_IO_BASE: u16 = 0x300;
-const NIC_IO_COUNT: u16 = 0x20;
-
-/// The PS/2 keyboard controller's ports (0x60 data, 0x64 status), covered by
-/// the shell's I/O Writ so it can read the keyboard from ring 3.
-const KBD_IO_BASE: u16 = 0x60;
-const KBD_IO_COUNT: u16 = 0x05;
+use muster::{Watch, muster};
+use sched::Outcome;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -91,15 +61,6 @@ static BOOT_OK: AtomicBool = AtomicBool::new(false);
 
 /// A `ret` instruction in writable data, for the no-execute test.
 static NX_PROBE: AtomicU8 = AtomicU8::new(0xC3);
-
-/// What the ring-3 test program should do, and so what counts as success.
-#[derive(Clone, Copy)]
-enum Watch {
-    /// Run its checks and exit with 0.
-    Checks,
-    /// Crash on purpose; the Keep should end it and keep Michael running.
-    Crash,
-}
 
 /// Called by `arch::boot` once the CPU is in 64-bit mode, with the serial
 /// log working and the boot loader's information copied out.
@@ -156,7 +117,14 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
         // Keep can't draw in, and then the screen stays dark.
         kprintln!("[keep] screen: the loader described a screen the Keep can't use for graphics");
     }
-    let booted = setup_memory(&boot, apic, graphics.as_ref());
+    let (mut frames, guards) = setup_memory(&boot, apic, graphics.as_ref());
+    let watch = muster(&boot, &mut frames);
+    frames.seal();
+    kprintln!(
+        "[keep] memory: {} KiB set aside at boot, {} MiB free; allocator sealed",
+        frames.used_bytes() >> 10,
+        frames.free_bytes() >> 20
+    );
     screen::init(graphics);
     let tick_counts = setup_timer();
 
@@ -169,7 +137,7 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
     );
     let walls_ok = walls.no_user_execute && walls.no_user_access && walls.hide_tables;
     BOOT_OK.store(
-        check_ok && long_mode && nx && walls_ok && booted.free_bytes > 0,
+        check_ok && long_mode && nx && walls_ok && frames.free_bytes() > 0,
         Ordering::Relaxed,
     );
 
@@ -180,8 +148,8 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
 
     banner::draw(&banner::Summary {
         usable_mib: boot.usable_bytes() >> 20,
-        free_mib: booted.free_bytes >> 20,
-        stack_guards: booted.stack_guards,
+        free_mib: frames.free_bytes() >> 20,
+        stack_guards: guards,
         ticks_per_second: TICKS_PER_SECOND,
         walls: walls_ok,
         nx,
@@ -193,109 +161,59 @@ pub fn keep_main(multiboot: bool, boot: BootInfo) -> ! {
         attack(name);
     }
 
-    // Networking mode (net=server|client): two Keeps are wired to one
-    // Ethernet and Gabriel talks to the other Rook over the wire. Only he
-    // runs; the self-test services stay down. The Keep exits with his
-    // result once he finishes.
-    if let Some(role) = boot.value("net") {
-        let arg = match role {
-            "server" => abi::gabriel::SERVER,
-            "client" => abi::gabriel::CLIENT,
-            _ => abi::gabriel::DHCP,
-        };
-        let gabriel = spawn_gabriel(&booted.gabriel, arg);
-        arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);
-        kprintln!("[keep] sched: timer on, {TICKS_PER_SECOND} ticks a second");
-        let ok = wait_for_gabriel(gabriel);
-        arch::qemu::exit(if ok {
-            arch::qemu::EXIT_SUCCESS
-        } else {
-            arch::qemu::EXIT_FAILURE
-        });
-    }
-
-    // Healing (test=supervise): Michael watches an angel that crashes and,
-    // through a Restart Writ, brings it back.
-    if boot.value("test") == Some("supervise") {
-        run_supervise_test(&booted.check, &booted.michael, tick_counts);
-    }
-
-    // Live update (test=update): Raphael verifies an update's Great Seal and
-    // then swaps the running ward from its A image into a second one loaded
-    // at boot (A/B), with nothing allocated after boot. With test=unsealed
-    // the image is not the one the seal is for, and he must refuse it.
-    if let (Some(update), Some(raphael)) = (booted.update.as_ref(), booted.raphael.as_ref()) {
-        run_update_test(&booted.check, update, raphael, tick_counts);
-    }
-
-    // The interactive console (the GRUB ISO boots here): a shell on the
-    // keyboard and the screen, the Vault for its files, and Michael to bring
-    // either back if it falls.
-    if let Some(shell) = booted.shell.as_ref() {
+    if matches!(watch, Watch::Shell) {
         banner::start_console();
-        let ask = |endpoint| Writ::Ask {
-            endpoint,
-            badge: abi::badge::SHELL,
-        };
-        let keyboard = Writ::Io {
-            base: KBD_IO_BASE,
-            count: KBD_IO_COUNT,
-        };
-        let writs = [keyboard, Writ::Console, ask(MICHAEL_EP), ask(VAULT_EP)];
-        let task = spawn_user("shell", shell, 0, &writs);
-        let michael = spawn_user("michael", &booted.michael, 0, &[MICHAEL_LISTENS]);
-        let writ = restart_writ(task, 0, shell, programs::SHELL);
-        sched::grant(michael, SHELL_POST, writ);
-        spawn_vault(&booted.vault, michael);
-        arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);
-        kprintln!("[keep] sched: timer on, {TICKS_PER_SECOND} ticks a second");
-        kprintln!("[keep] console: shell ready on the keyboard and screen (task {task})");
-        sched::become_idle();
     }
-
-    // Everything else runs under the scheduler. Michael comes first.
-    let michael = spawn_user("michael", &booted.michael, 0, &[MICHAEL_LISTENS]);
-
-    let watch = match boot.value("test") {
-        Some("taskstack") => {
-            // A kernel task that overflows its stack: a ring-0 fault, so
-            // the Keep stops rather than ending just the task.
-            kprintln!("[keep] test: overflowing a kernel task's stack");
-            spawn_kernel("overflow", overflow, 0);
-            None
-        }
-        Some("crash") => {
-            let check = spawn_user("check", &booted.check, abi::check::CRASH, &[]);
-            Some((check, Watch::Crash, None))
-        }
-        // Console boot (a GRUB ISO on a plain PC or VM): bring up the Keep,
-        // the supervisor and the ring-3 self-check, but nothing that needs
-        // QEMU's emulated devices — no Vault (no disk) and no Gabriel (no
-        // NE2000). The self-check runs its device-free parts and the Keep
-        // idles at the banner.
-        _ if boot.has_word("console") => {
-            let check = spawn_check(&booted, abi::check::CONSOLE);
-            Some((check, Watch::Checks, None))
-        }
-        _ => {
-            let check = spawn_check(&booted, abi::check::CALLS);
-            spawn_vault(&booted.vault, michael);
-            let role = abi::gabriel::DHCP;
-            let gabriel = spawn_gabriel(&booted.gabriel, role);
-            let writ = restart_writ(gabriel, role, &booted.gabriel, programs::GABRIEL);
-            sched::grant(michael, GABRIEL_POST, writ);
-            Some((check, Watch::Checks, Some(gabriel)))
-        }
-    };
-
     arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);
     kprintln!(
         "[keep] sched: timer on, {TICKS_PER_SECOND} ticks a second; the boot thread is now the idle task"
     );
 
     match watch {
-        Some((check, how, gabriel)) => supervise(michael, check, how, check_ok, gabriel),
-        None => sched::become_idle(),
+        Watch::Peace => sched::become_idle(),
+        Watch::Shell => {
+            kprintln!("[keep] console: the keyboard and screen are the shell's");
+            sched::become_idle()
+        }
+        Watch::Checks { check, gabriel } => {
+            let passed = outcome_of(check) == Outcome::Exited(0);
+            kprintln!(
+                "[keep] user: the ring-3 test program {}",
+                if passed {
+                    "ran its checks, and all of them passed"
+                } else {
+                    "FAILED"
+                }
+            );
+            // Gabriel drives the network card meanwhile.
+            report(check_ok, passed, gabriel.is_none_or(wait_for_gabriel))
+        }
+        Watch::Crash { check, michael } => {
+            let passed = outcome_of(check) == Outcome::Faulted && sched::is_alive(michael);
+            kprintln!(
+                "[keep] user: the ring-3 test program {}",
+                if passed {
+                    "crashed; the Keep ended it, and Michael is still on watch"
+                } else {
+                    "should have crashed, and only itself"
+                }
+            );
+            report(check_ok, passed, true)
+        }
+        Watch::Healing(angel) => {
+            while outcome_of(angel) != Outcome::Exited(0) {
+                arch::cpu::wait_for_interrupt();
+            }
+            kprintln!(
+                "[keep] supervise: Michael healed the fallen angel; Rook stands watch over itself"
+            );
+            arch::qemu::exit(arch::qemu::EXIT_SUCCESS);
+        }
+        Watch::Network(gabriel) => arch::qemu::exit(if wait_for_gabriel(gabriel) {
+            arch::qemu::EXIT_SUCCESS
+        } else {
+            arch::qemu::EXIT_FAILURE
+        }),
     }
 }
 
@@ -303,60 +221,25 @@ fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "OFF" }
 }
 
-/// Watch the ring-3 test program finish, report the result, and in
-/// self-test mode end the run.
-fn supervise(
-    michael: usize,
-    check: usize,
-    how: Watch,
-    check_ok: bool,
-    gabriel: Option<usize>,
-) -> ! {
-    let outcome = loop {
+/// Wait for the task in `slot` to end, and return how it did.
+fn outcome_of(slot: usize) -> Outcome {
+    loop {
+        if let Some(outcome) = sched::outcome(slot) {
+            return outcome;
+        }
         arch::cpu::wait_for_interrupt();
-        if let Some(outcome) = sched::outcome(check) {
-            break outcome;
-        }
-    };
-    let michael_alive = sched::is_alive(michael);
-    let passed = match how {
-        Watch::Checks => outcome == Outcome::Exited(0),
-        Watch::Crash => outcome == Outcome::Faulted && michael_alive,
-    };
-    match (how, outcome) {
-        (Watch::Checks, Outcome::Exited(code)) => {
-            kprintln!("[keep] user: the ring-3 test program ran its checks and exited with {code}")
-        }
-        (Watch::Crash, Outcome::Faulted) => kprintln!(
-            "[keep] user: the ring-3 test program crashed; the Keep ended it, and Michael is {}",
-            if michael_alive {
-                "still on watch"
-            } else {
-                "GONE"
-            }
-        ),
-        (_, Outcome::Exited(code)) => {
-            kprintln!("[keep] user: the ring-3 test program exited with {code}, unexpectedly")
-        }
-        (_, Outcome::Faulted) => {
-            kprintln!("[keep] user: the ring-3 test program faulted, unexpectedly")
-        }
     }
+}
+
+/// Say whether ring 3 works, on the screen too, and in self-test mode end
+/// the run. Stop if anything failed.
+fn report(check_ok: bool, ring3: bool, network: bool) -> ! {
     kprintln!(
         "[keep] user: ring 3 {}",
-        if passed { "works" } else { "FAILED" }
+        if ring3 { "works" } else { "FAILED" }
     );
-    banner::draw_checks(check_ok, Some(passed));
-
-    // Gabriel drives the network card concurrently; wait for him to finish
-    // his proof before tearing the machine down, so his result reaches the
-    // log. He bounds his own polling, so this cannot hang the Keep.
-    let net_ok = match gabriel {
-        Some(g) => wait_for_gabriel(g),
-        None => true,
-    };
-    let passed = passed && net_ok;
-
+    banner::draw_checks(check_ok, Some(ring3));
+    let passed = ring3 && network;
     if SELFTEST.load(Ordering::Relaxed) {
         let selftest = BOOT_OK.load(Ordering::Relaxed) && passed;
         kprintln!(
@@ -392,38 +275,14 @@ fn log_memory_map(boot: &BootInfo) {
     kprintln!("[keep] memory: {} MiB usable", boot.usable_bytes() >> 20);
 }
 
-struct Booted {
-    free_bytes: u64,
-    /// Stacks with an unmapped guard below them.
-    stack_guards: usize,
-    michael: user::Program,
-    check: user::Program,
-    /// A second copy of `check`, for it to trade messages with.
-    peer: user::Program,
-    vault: user::Program,
-    gabriel: user::Program,
-    /// The ward's next version, for the live-update tests: the "B" slot an
-    /// update swaps the ward into. It is loaded at boot, since nothing can
-    /// be allocated once the frame allocator is sealed.
-    update: Option<Update>,
-    /// Raphael, the healer, loaded only for the live-update demo.
-    raphael: Option<user::Program>,
-    /// The interactive shell, loaded only for the console/ISO boot.
-    shell: Option<user::Program>,
-}
-
-/// An update waiting to be applied: its program, loaded into an address
-/// space of its own, and the hash of the image that came from.
-struct Update {
-    program: user::Program,
-    image_hash: [u8; abi::HASH_LEN],
-}
-
-/// Replace the boot page tables with the Keep's own, load the user
-/// programs into address spaces of their own, then seal the frame
-/// allocator: from here on the Keep allocates nothing. `apic` is the local
-/// APIC's register page, which the new tables map.
-fn setup_memory(boot: &BootInfo, apic: u64, screen: Option<&bootinfo::Framebuffer>) -> Booted {
+/// Replace the boot page tables with the Keep's own. `apic` is the local
+/// APIC's register page, which the new tables map. Returns the rest of the
+/// memory, and how many stacks have an unmapped guard below them.
+fn setup_memory(
+    boot: &BootInfo,
+    apic: u64,
+    screen: Option<&bootinfo::Framebuffer>,
+) -> (Frames, usize) {
     let layout = arch::layout::kernel();
     let reserved = [
         Range {
@@ -448,6 +307,7 @@ fn setup_memory(boot: &BootInfo, apic: u64, screen: Option<&bootinfo::Framebuffe
         fail_closed();
     }
     sched::set_kernel_space(kernel.space.root());
+    garrison::set_kernel_space(kernel.space);
     kprintln!(
         "[keep] memory: own page tables loaded: code read+execute, constants read-only, data no-execute"
     );
@@ -456,78 +316,13 @@ fn setup_memory(boot: &BootInfo, apic: u64, screen: Option<&bootinfo::Framebuffe
         kernel.guard_pages,
         kernel.window_bytes >> 20
     );
-
-    let michael = load_program("michael", programs::MICHAEL, &kernel.space, &mut frames);
-    let check = load_program("check", programs::CHECK, &kernel.space, &mut frames);
-    let peer = load_program("peer", programs::CHECK, &kernel.space, &mut frames);
-    let vault = load_program("vault", programs::VAULT, &kernel.space, &mut frames);
-    let gabriel = load_program("gabriel", programs::GABRIEL, &kernel.space, &mut frames);
-    // For the live-update tests, load — while the allocator is still open —
-    // the ward's next version and Raphael, who decides whether it may run.
-    let new_image = match boot.value("test") {
-        Some("update") => Some(programs::WARD),
-        Some("unsealed") => Some(programs::CHECK),
-        _ => None,
-    };
-    let update = new_image.map(|image| Update {
-        program: load_program("ward", image, &kernel.space, &mut frames),
-        image_hash: crypto::sha3_256(image),
-    });
-    let raphael = update
-        .is_some()
-        .then(|| load_program("raphael", programs::RAPHAEL, &kernel.space, &mut frames));
-    // The interactive console, loaded only when asked for (the GRUB ISO).
-    let shell = boot
-        .has_word("shell")
-        .then(|| load_program("shell", programs::SHELL, &kernel.space, &mut frames));
-
-    frames.seal();
     kprintln!(
         "[keep] memory: {} task stacks of {} KiB, each above a {} KiB unmapped gap; local APIC uncached",
         kernel.task_stacks,
         arch::layout::STACK_SIZE >> 10,
         (arch::layout::STACK_SLOT - arch::layout::STACK_SIZE) >> 10
     );
-    kprintln!(
-        "[keep] memory: {} KiB set aside at boot, {} MiB free; allocator sealed",
-        frames.used_bytes() >> 10,
-        frames.free_bytes() >> 20
-    );
-    Booted {
-        free_bytes: frames.free_bytes(),
-        stack_guards: kernel.guard_pages + kernel.task_stacks,
-        michael,
-        check,
-        peer,
-        vault,
-        gabriel,
-        update,
-        raphael,
-        shell,
-    }
-}
-
-/// Load one embedded user program, or stop if it won't load.
-fn load_program(
-    name: &str,
-    elf: &[u8],
-    kernel: &arch::paging::AddressSpace,
-    frames: &mut Frames,
-) -> user::Program {
-    match user::load(elf, kernel, frames) {
-        Ok(program) => {
-            kprintln!(
-                "[keep] user: loaded {name}: entry {:#x}, stack top {:#x}",
-                program.entry,
-                program.stack_top
-            );
-            program
-        }
-        Err(e) => {
-            kprintln!("[keep] user: can't load {name}: {e}; stopping");
-            fail_closed();
-        }
-    }
+    (frames, kernel.guard_pages + kernel.task_stacks)
 }
 
 /// Turn on the local APIC and measure its timer against the PIT. Returns
@@ -547,86 +342,6 @@ fn setup_timer() -> u32 {
             fail_closed();
         }
     }
-}
-
-/// Start a kernel task, or stop if there's no slot for it.
-fn spawn_kernel(name: &'static str, entry: extern "C" fn(u64) -> !, arg: u64) -> usize {
-    match sched::spawn(name, entry, arg) {
-        Some(slot) => slot,
-        None => {
-            kprintln!("[keep] sched: no free slot for task {name}; stopping");
-            fail_closed();
-        }
-    }
-}
-
-/// Start a user task with the Writs in `caps`, or stop if there's no slot
-/// for it.
-fn spawn_user(name: &'static str, program: &user::Program, arg: u64, caps: &[Writ]) -> usize {
-    match sched::spawn_user(name, program, arg, caps) {
-        Some(slot) => {
-            kprintln!("[keep] sched: task {slot} ({name}) ready in ring 3");
-            slot
-        }
-        None => {
-            kprintln!("[keep] sched: no free slot for task {name}; stopping");
-            fail_closed();
-        }
-    }
-}
-
-/// The right to restart the task in `slot`, which was started in `role` and
-/// runs `program`, loaded from `image`.
-fn restart_writ(slot: usize, role: u64, program: &user::Program, image: &'static [u8]) -> Writ {
-    Writ::Restart(RestartRecipe {
-        slot,
-        role,
-        entry: program.entry,
-        stack_top: program.stack_top,
-        space_root: program.space.root(),
-        image,
-    })
-}
-
-/// Start the self-check in `role`, with Writs to ask Michael, the Vault and
-/// its peer, which it trades messages with.
-fn spawn_check(booted: &Booted, role: u64) -> usize {
-    let listen = Writ::Listen { endpoint: PEER_EP };
-    spawn_user("peer", &booted.peer, abi::check::PEER, &[listen]);
-    let ask = |endpoint| Writ::Ask {
-        endpoint,
-        badge: abi::badge::CHECK,
-    };
-    let writs = [ask(MICHAEL_EP), ask(VAULT_EP), ask(PEER_EP)];
-    spawn_user("check", &booted.check, role, &writs)
-}
-
-/// Start the Vault, with an I/O Writ for the ATA bus and its endpoint, under
-/// Michael's watch.
-fn spawn_vault(program: &user::Program, michael: usize) {
-    let disk = Writ::Io {
-        base: ATA_IO_BASE,
-        count: ATA_IO_COUNT,
-    };
-    let listen = Writ::Listen { endpoint: VAULT_EP };
-    let vault = spawn_user("vault", program, 0, &[disk, listen]);
-    let writ = restart_writ(vault, 0, program, programs::VAULT);
-    sched::grant(michael, VAULT_POST, writ);
-}
-
-/// Start the `gabriel` messenger in the given role: an I/O Writ for the
-/// network card's ports (handle 0) and nothing else, so the NIC driver runs
-/// in ring 3.
-fn spawn_gabriel(program: &user::Program, role: u64) -> usize {
-    spawn_user(
-        "gabriel",
-        program,
-        role,
-        &[Writ::Io {
-            base: NIC_IO_BASE,
-            count: NIC_IO_COUNT,
-        }],
-    )
 }
 
 /// Wait for Gabriel to finish driving the network card and report how it
@@ -652,85 +367,6 @@ fn wait_for_gabriel(gabriel: usize) -> bool {
     }
     kprintln!("[keep] user: gabriel did not finish in time");
     false
-}
-
-/// Healing: run an angel that crashes the first time, and Michael with the
-/// Writ to start it again. It passes if the angel then ends well.
-fn run_supervise_test(check: &user::Program, michael: &user::Program, tick_counts: u32) -> ! {
-    let role = abi::check::FALL_ONCE;
-    let angel = spawn_user("check", check, role, &[]);
-    let michael = spawn_user("michael", michael, 0, &[MICHAEL_LISTENS]);
-    let writ = restart_writ(angel, role, check, programs::CHECK);
-    sched::grant(michael, CHECK_POST, writ);
-    arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);
-    kprintln!("[keep] sched: timer on, {TICKS_PER_SECOND} ticks a second");
-
-    while sched::outcome(angel) != Some(Outcome::Exited(0)) {
-        arch::cpu::wait_for_interrupt();
-    }
-    kprintln!("[keep] supervise: Michael healed the fallen angel; Rook stands watch over itself");
-    arch::qemu::exit(arch::qemu::EXIT_SUCCESS);
-}
-
-/// Live update, driven by Raphael. The ward runs its A image and waits on
-/// an endpoint. Raphael asks the Keep for the hash of the new image and for
-/// the seal it came with, and only if the Round Table sealed that hash does
-/// he swap the ward into it. The new version then hears from Raphael at the
-/// same endpoint and exits. If the seal is for another image, Raphael must
-/// refuse and the ward must stay as it was.
-fn run_update_test(
-    ward: &user::Program,
-    update: &Update,
-    raphael: &user::Program,
-    tick_counts: u32,
-) -> ! {
-    let listen = Writ::Listen { endpoint: WARD_EP };
-    let ward = spawn_user("ward", ward, abi::check::WARD, &[listen]);
-    let raphael = spawn_user(
-        "raphael",
-        raphael,
-        0,
-        &[
-            Writ::Update(UpdateRecipe {
-                slot: ward,
-                space_root: update.program.space.root(),
-                entry: update.program.entry,
-                stack_top: update.program.stack_top,
-                image_hash: update.image_hash,
-                seal: programs::WARD_SEAL,
-            }),
-            Writ::Ask {
-                endpoint: WARD_EP,
-                badge: 0,
-            },
-        ],
-    );
-    arch::apic::start_timer(arch::idt::TIMER_VECTOR, tick_counts);
-    kprintln!("[keep] sched: timer on, {TICKS_PER_SECOND} ticks a second");
-
-    let sealed = update.image_hash == crypto::sha3_256(programs::WARD);
-    let passed = loop {
-        arch::cpu::wait_for_interrupt();
-        match (sched::outcome(ward), sched::outcome(raphael)) {
-            (Some(ended), _) => break sealed && ended == Outcome::Exited(0),
-            (None, Some(ended)) if ended != Outcome::Exited(0) => {
-                break !sealed && ended == Outcome::Exited(abi::raphael::REFUSED);
-            }
-            _ => {}
-        }
-    };
-    match (passed, sealed) {
-        (true, true) => kprintln!("[keep] update: the ward runs its sealed new version"),
-        (true, false) => {
-            kprintln!("[keep] update: the unsealed image never ran, and the ward is untouched")
-        }
-        (false, _) => kprintln!("[keep] update: the update went wrong; stopping"),
-    }
-    arch::qemu::exit(if passed {
-        arch::qemu::EXIT_SUCCESS
-    } else {
-        arch::qemu::EXIT_FAILURE
-    });
 }
 
 /// The kernel-task-stack test: recurse until the task's stack runs out.

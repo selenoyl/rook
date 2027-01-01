@@ -132,49 +132,60 @@ pub fn answer(message: &[u8]) -> Result<(), Refused> {
     call(call::ANSWER, [address, length]).map(drop)
 }
 
-/// How the task that a Restart Writ at `handle` names is doing. Decode the
-/// result with `abi::status`.
+/// How the task that a Restart or Update Writ at `handle` names is doing.
+/// Decode the result with `abi::status`.
 pub fn watch(handle: u64) -> Result<u64, Refused> {
     call(call::WATCH, [handle])
 }
 
-/// Start the task a Restart Writ at `handle` names again, with its memory
-/// as new, and tell it that it has fallen `falls` times. Refused unless it
-/// has ended.
+/// Say that this program is up and working, whoever is watching.
+pub fn check_in() -> Result<(), Refused> {
+    call(call::CHECK_IN, [abi::RELEASE.0]).map(drop)
+}
+
+/// Start the task that a Restart or Update Writ at `handle` names, with its
+/// memory as new, and tell it that it has fallen `falls` times. Refused while
+/// it is alive.
 pub fn restart(handle: u64, falls: u64) -> Result<(), Refused> {
     call(call::RESTART, [handle, falls]).map(drop)
 }
 
-/// Live-update the task an Update Writ at `handle` names: swap it into its
-/// second (B) image and start it with `arg`. The caller is expected to have
-/// verified the update's Great Seal first. Refused without the Writ.
-pub fn update(handle: u64, arg: u64) -> Result<(), Refused> {
-    call(call::UPDATE, [handle, arg]).map(drop)
+/// Have the task that an Update Writ at `handle` names run the image on its
+/// other side, and give it `news` of that (see `abi::arg`). Once more takes
+/// it back. Whoever calls this has checked that image's Great Seal.
+pub fn update(handle: u64, news: u64) -> Result<(), Refused> {
+    call(call::UPDATE, [handle, news]).map(drop)
 }
 
-/// The hash of the image that the Update Writ at `handle` would swap in, as
-/// the Keep measured it when it loaded it.
+/// Put `part` of an image, at most `abi::MAX_PART` bytes, on the other side
+/// of the task that an Update Writ at `handle` names. The parts come in
+/// order, and the one at offset 0 starts over.
+pub fn stage(handle: u64, offset: u64, part: &[u8]) -> Result<(), Refused> {
+    let (address, length) = (part.as_ptr() as u64, part.len() as u64);
+    call(call::STAGE, [handle, offset, address, length]).map(drop)
+}
+
+/// The hash of the image on the other side of the task that an Update Writ at
+/// `handle` names, as the Keep has it.
 pub fn measure(handle: u64) -> Result<[u8; abi::HASH_LEN], Refused> {
     let mut hash = [0u8; abi::HASH_LEN];
     call(call::MEASURE, [handle, hash.as_mut_ptr() as u64])?;
     Ok(hash)
 }
 
-/// Read the Great Seal that came with the update the Update Writ at
-/// `handle` names. Returns its length; one longer than `out` is cut short.
-pub fn read_seal(handle: u64, out: &mut [u8]) -> Result<usize, Refused> {
-    let mut len = 0;
-    while len < out.len() {
-        let part = &mut out[len..];
-        let room = part.len().min(abi::MAX_READ_SEAL as usize) as u64;
-        let address = part.as_mut_ptr() as u64;
-        let copied = call(call::READ_SEAL, [handle, len as u64, address, room])?;
-        if copied == 0 {
+/// Read from the file that a File Writ at `handle` names, from byte `offset`
+/// on, as far as it goes or `room` does. Returns how many bytes that was.
+pub fn read(handle: u64, offset: u64, room: &mut [u8]) -> Result<usize, Refused> {
+    let mut done = 0;
+    for part in room.chunks_mut(abi::MAX_PART as usize) {
+        let (address, length) = (part.as_mut_ptr() as u64, part.len() as u64);
+        let got = call(call::READ, [handle, offset + done as u64, address, length])? as usize;
+        done += got;
+        if got < part.len() {
             break;
         }
-        len += copied as usize;
     }
-    Ok(len)
+    Ok(done)
 }
 
 /// Read one byte from a device register through an I/O Writ.

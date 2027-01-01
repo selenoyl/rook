@@ -1,32 +1,35 @@
-//! ward: the next version of the ward in the live-update test. It is a
-//! program of its own, so when it runs, new code really has been swapped
-//! in, and only its hash is under the Round Table's seal.
+//! ward: what the self-check swaps its peer for, to see that a live update
+//! works. It is a program of its own, so whoever answers where the peer was
+//! listening can't be the peer. It answers every question with the news it
+//! was started with.
 //!
-//! The Keep seeds its capability table at boot, and the update keeps it:
-//!   handle 0  listen for Raphael
+//! It never checks in. So it also stands in for an update that starts, and
+//! then does nothing.
+//!
+//! Its one Writ is the peer's:
+//!   handle 0  listen
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
-use user::FOREVER;
+use user::abi::arg;
+use user::{FOREVER, TICKS_PER_SECOND};
 
 const ASKED: u64 = 0;
 
 user::program!(main);
 
-/// Say hello, then echo Raphael's two questions, which come in order.
-fn main(_: u64) -> ! {
-    let _ = user::log("version 2 running: new code, sealed by the Round Table");
-    for expected in 1..=2 {
-        let mut question = [0u8; 1];
-        let heard = user::listen(ASKED, &mut question, FOREVER);
-        if !matches!(heard, Ok((_, 1))) || question[0] != expected {
-            user::logln!("question {expected} was lost in the update");
-            user::exit(1);
+fn main(arg: u64) -> ! {
+    let _ = user::log("running, in place of another program");
+    // Whoever waits for the program before this one must not get an answer
+    // from this one.
+    let _ = user::answer(b"?");
+    loop {
+        if user::listen(ASKED, &mut [0; 8], FOREVER).is_ok() {
+            let _ = user::answer(&[arg::news(arg) as u8]);
+        } else {
+            let _ = user::sleep(TICKS_PER_SECOND);
         }
-        let _ = user::answer(&question);
     }
-    let _ = user::log("heard both questions, in order, where version 1 was listening");
-    user::exit(0)
 }

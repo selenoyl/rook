@@ -12,5 +12,8 @@ bench = false
 [dependencies]
 crypto = { path = "../crypto" }
 
+[dev-dependencies]
+abi = { path = "../abi" }
+
 [lints]
 workspace = true

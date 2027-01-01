@@ -163,14 +163,19 @@ that rule, built on `crypto`:
   and an install-by **expiry**, and an image approval can never be replayed
   as a Table one.
 
-A seal travels with its update as bytes (`seal/src/bundle.rs`), and
-[Raphael](services.md#raphael-sealed-updates), the healer, checks it. The
-crate holds no secrets itself; its host tests cover a 2-of-3 Table sealing an image and authorizing a
-new Table, and every rule that must refuse one — too few seats, a repeated
-seat, a wrong signature, a tampered hash, an older version, the wrong
-Table, an expired approval, a malformed Table, and bytes that were cut short,
-lengthened or changed. Signing is deterministic
-and, like the crypto beneath it, **not audited**.
+- An image approval also names the program it is for and the version of the
+  Keep's calls that it needs, so a sealed shell can't be passed off as
+  something else.
+
+A seal travels in front of its image, in one package (`seal/src/package.rs`).
+[Raphael](services.md#raphael-sealed-updates), the healer, checks it, keeps the
+version counter, and lists what that doesn't protect against yet. The crate
+holds no secrets itself. Its host tests cover a 2-of-3 Table sealing an image
+and authorizing a new Table, and every rule that must refuse one: too few
+seats, a repeated seat, a wrong signature, a tampered hash, an older version,
+another program, the wrong Table, an expired approval, a malformed Table, and
+bytes that were cut short, lengthened or changed. Signing is deterministic and,
+like the crypto beneath it, **not audited**.
 
 ## The Signet: approval in your pocket
 

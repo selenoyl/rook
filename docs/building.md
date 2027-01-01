@@ -63,10 +63,9 @@ under a minute.
 - **Host tests** cover each library: the official cryptographic vectors, every
   refusal the protocols must make, and random and corrupted packets.
 - **Boot tests** (`tests/boot_test.py`) start the Keep with a command line and
-  check its log and how it ended. Six must succeed: the full self-check, the
-  console boot, a crashed task the Keep ends, one Michael heals, and Raphael's
-  sealed and unsealed updates. Six attack the Keep's own protections and must
-  be stopped:
+  check its log and how it ended. Four must succeed: the full self-check, the
+  console boot, a crashed task the Keep ends, and one Michael heals. Six attack
+  the Keep's own protections and must be stopped:
 
 | Test | The attack | What stops it |
 | --- | --- | --- |
@@ -82,6 +81,8 @@ under a minute.
   letters back out of the pixels, in graphics and in text mode. It also checks
   the start page's art pixel for pixel, cuts the power to see that files are
   still there, and makes sure a disk with something else on it stays untouched.
+  And it puts newer shells on the disk for Raphael: one that works, one with a
+  bit changed, and one that hangs.
 - **Review checks** (`tools/check.py`): `unsafe` only where it is allowed and
   listed in [UNSAFE.md](../UNSAFE.md), and the Keep under 10,000 lines.
 

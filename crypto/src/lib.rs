@@ -46,7 +46,7 @@ pub use mlkem::{
 };
 pub use poly1305::{Poly1305, poly1305};
 pub use sha2::{Sha256, Sha512, sha256, sha512};
-pub use sha3::{Shake256, sha3_256, sha3_512, shake128, shake256};
+pub use sha3::{Sha3_256, Shake256, sha3_256, sha3_512, shake128, shake256};
 pub use slhdsa::{
     PK_LEN as SLHDSA_PK_LEN, SIG_LEN as SLHDSA_SIG_LEN, SK_LEN as SLHDSA_SK_LEN,
     keygen as slhdsa_keygen, sign as slhdsa_sign, verify as slhdsa_verify,
@@ -409,6 +409,22 @@ mod tests {
             h.update(core::slice::from_ref(byte));
         }
         assert_eq!(h.finalize(), sha256(b"abc"));
+
+        // SHA-3, around its block of 136 bytes and however it is cut up.
+        let data: [u8; 409] = core::array::from_fn(|i| i as u8);
+        for length in [0, 1, 135, 136, 137, 271, 272, 273, 409] {
+            for cut in [1, 7, 135, 136, 137, 409] {
+                let mut h = Sha3_256::new();
+                for part in data[..length].chunks(cut) {
+                    h.update(part);
+                }
+                assert_eq!(
+                    h.finalize(),
+                    sha3_256(&data[..length]),
+                    "{length} in {cut}s"
+                );
+            }
+        }
     }
 
     #[test]

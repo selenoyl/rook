@@ -71,9 +71,9 @@ flowchart TB
 | --- | --- |
 | **The Keep** | A microkernel of under 5,000 lines. Memory is never both writable and executable, every stack has a guard page, and nothing is allocated after boot. [→](docs/keep.md) |
 | **Writs** | Unforgeable rights, kept by the Keep: to message a task, drive a device, write on the screen, or restart or update another task. Without the Writ, the answer is no. [→](docs/keep.md#writs-and-messages) |
-| **Self-healing** | When a program crashes, the Keep ends only that program, and Michael can start it afresh. [→](docs/keep.md#healing) |
+| **Self-healing** | When a program crashes, the Keep ends only that program, and Michael can start it afresh. [→](docs/keep.md#healing-and-updating) |
 | **Drawbridge** | Private sessions where both ends prove who they are: X25519 + ML-KEM-1024, Ed25519 + ML-DSA-87. [→](docs/security.md#drawbridge-private-proven-sessions) |
-| **The Great Seal** | Raphael applies an update only if enough of the Round Table's seats signed that exact image, each with Ed25519 and SLH-DSA. [→](docs/services.md#raphael-sealed-updates) |
+| **The Great Seal** | Raphael runs an update only if enough of the Round Table's seats signed that exact image. If it doesn't work he goes back to the one before, and never below one that did. [→](docs/services.md#raphael-sealed-updates) |
 | **The Vault** | Files on a disk, which outlast a power cut. The driver and the filesystem run in ring 3, and each program reaches only its own part. [→](docs/services.md#the-vault-storage) |
 | **Gabriel and Courier** | A network driver in ring 3, and reliable encrypted delivery between two machines over ordinary Ethernet. [→](docs/services.md#gabriel-on-a-real-wire) |
 
@@ -83,9 +83,8 @@ all in this repository. `unsafe` is allowed in two places, and
 
 ## What is next
 
-1. **Updates that travel.** Raphael's update is built into the image today. It
-   should arrive over Courier, keep its version counter across reboots, and roll
-   back if the new version doesn't come up.
+1. **Updates that travel.** Raphael finds his updates on the disk today. They
+   should come from another Rook, over Courier.
 2. **More machines.** UEFI, so newer PCs and Hyper-V Generation 2 can boot it.
 
 ---

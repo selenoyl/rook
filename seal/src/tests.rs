@@ -11,6 +11,11 @@ use std::sync::OnceLock;
 const NOW: u64 = 1_000;
 const SOON: u64 = 2_000; // a comfortable expiry
 const IMG_VERSION: u64 = 5;
+const INTERFACE: u32 = 1;
+
+fn ward() -> Kind {
+    Kind::image("ward", INTERFACE).unwrap()
+}
 
 struct Fixture {
     table: RoundTable,
@@ -34,7 +39,7 @@ fn fixture() -> &'static Fixture {
         let table = RoundTable::new(1, 2, &publics).expect("well-formed table");
         let img = image_hash(b"a trustworthy update");
         let manifest = Manifest {
-            kind: Kind::Image,
+            kind: ward(),
             payload_hash: img,
             version: IMG_VERSION,
             table_version: 1,
@@ -69,7 +74,7 @@ fn two_of_three_seats_seal_an_image() {
         },
     ];
     assert_eq!(
-        verify_image(&f.table, &f.manifest, &f.img, &approvals, NOW, 0),
+        verify_image(&f.table, &f.manifest, ward(), &f.img, &approvals, NOW, 0),
         Ok(())
     );
 }
@@ -82,7 +87,7 @@ fn one_seat_is_not_enough() {
         sig: &f.a0,
     }];
     assert_eq!(
-        verify_image(&f.table, &f.manifest, &f.img, &approvals, NOW, 0),
+        verify_image(&f.table, &f.manifest, ward(), &f.img, &approvals, NOW, 0),
         Err(SealError::NotEnoughSeats)
     );
 }
@@ -101,7 +106,7 @@ fn the_same_seat_twice_counts_once() {
         },
     ];
     assert_eq!(
-        verify_image(&f.table, &f.manifest, &f.img, &approvals, NOW, 0),
+        verify_image(&f.table, &f.manifest, ward(), &f.img, &approvals, NOW, 0),
         Err(SealError::NotEnoughSeats)
     );
 }
@@ -122,7 +127,7 @@ fn a_wrong_signature_does_not_count() {
         },
     ];
     assert_eq!(
-        verify_image(&f.table, &f.manifest, &f.img, &approvals, NOW, 0),
+        verify_image(&f.table, &f.manifest, ward(), &f.img, &approvals, NOW, 0),
         Err(SealError::NotEnoughSeats)
     );
 }
@@ -142,7 +147,7 @@ fn a_tampered_image_hash_is_refused() {
     ];
     let other = image_hash(b"a swapped image");
     assert_eq!(
-        verify_image(&f.table, &f.manifest, &other, &approvals, NOW, 0),
+        verify_image(&f.table, &f.manifest, ward(), &other, &approvals, NOW, 0),
         Err(SealError::HashMismatch)
     );
 }
@@ -165,6 +170,7 @@ fn an_older_image_version_is_refused() {
         verify_image(
             &f.table,
             &f.manifest,
+            ward(),
             &f.img,
             &approvals,
             NOW,
@@ -188,7 +194,15 @@ fn an_expired_approval_is_refused() {
         },
     ];
     assert_eq!(
-        verify_image(&f.table, &f.manifest, &f.img, &approvals, SOON + 1, 0),
+        verify_image(
+            &f.table,
+            &f.manifest,
+            ward(),
+            &f.img,
+            &approvals,
+            SOON + 1,
+            0
+        ),
         Err(SealError::Expired)
     );
 }
@@ -201,7 +215,7 @@ fn a_seat_index_outside_the_table_is_refused() {
         sig: &f.a0,
     }];
     assert_eq!(
-        verify_image(&f.table, &f.manifest, &f.img, &approvals, NOW, 0),
+        verify_image(&f.table, &f.manifest, ward(), &f.img, &approvals, NOW, 0),
         Err(SealError::BadSeat)
     );
 }
@@ -227,7 +241,7 @@ fn a_manifest_for_another_table_is_refused() {
         },
     ];
     assert_eq!(
-        verify_image(&f.table, &m, &f.img, &approvals, NOW, 0),
+        verify_image(&f.table, &m, ward(), &f.img, &approvals, NOW, 0),
         Err(SealError::WrongTable)
     );
 }
@@ -357,6 +371,45 @@ fn malformed_tables_are_refused() {
     assert!(RoundTable::new(1, 2, s).is_some());
 }
 
+#[test]
+fn an_approval_is_for_one_program_and_one_interface() {
+    let f = fixture();
+    let approvals = [
+        Approval {
+            seat: 0,
+            sig: &f.a0,
+        },
+        Approval {
+            seat: 1,
+            sig: &f.a1,
+        },
+    ];
+    let others = [
+        Kind::image("shell", INTERFACE).unwrap(),
+        Kind::image("ward", INTERFACE + 1).unwrap(),
+        Kind::Table,
+    ];
+    for what in others {
+        let asked = verify_image(&f.table, &f.manifest, what, &f.img, &approvals, NOW, 0);
+        assert_eq!(asked, Err(SealError::WrongKind));
+        // And relabeling the manifest breaks the signatures.
+        let m = Manifest {
+            kind: what,
+            ..f.manifest
+        };
+        let relabeled = verify_image(&f.table, &m, what, &f.img, &approvals, NOW, 0);
+        assert_eq!(relabeled, Err(SealError::NotEnoughSeats));
+    }
+}
+
+#[test]
+fn a_program_has_a_plain_name() {
+    assert!(Kind::image("a-16-letter-name", 1).is_some());
+    for bad in ["", "a-17-letter-name.", "two words", "caf\u{e9}", "nul\0"] {
+        assert!(Kind::image(bad, 1).is_none(), "{bad:?}");
+    }
+}
+
 fn sealed_bytes() -> Vec<u8> {
     let f = fixture();
     let approvals = [
@@ -369,24 +422,30 @@ fn sealed_bytes() -> Vec<u8> {
             sig: &f.a2,
         },
     ];
-    let mut bytes = vec![0u8; bundle::bundle_len(2)];
-    let len = bundle::write_bundle(&f.manifest, &approvals, &mut bytes);
-    assert_eq!(len, Some(bytes.len()));
+    let mut bytes = vec![0u8; package::MAX_SEAL];
+    let len = package::write_seal(&f.manifest, 20, &approvals, &mut bytes).unwrap();
+    bytes.truncate(len);
     bytes
 }
 
-/// Read a bundle and verify it over the fixture's image, as Raphael does.
+/// Read a seal and verify it over the fixture's image, as Raphael does.
 fn check_bytes(bytes: &[u8]) -> Option<Result<(), SealError>> {
     let f = fixture();
-    let read = bundle::Bundle::read(bytes)?;
-    let sigs: Vec<_> = read.approvals().collect();
+    let header = package::Header::read(bytes)?;
+    if bytes.len() < header.seal_len() {
+        return None;
+    }
+    let sigs: Vec<_> = (0..header.approvals)
+        .map(|i| package::approval(bytes, i).unwrap())
+        .collect();
     let approvals: Vec<_> = sigs
         .iter()
         .map(|(seat, sig)| Approval { seat: *seat, sig })
         .collect();
     Some(verify_image(
         &f.table,
-        &read.manifest,
+        &header.manifest,
+        ward(),
         &f.img,
         &approvals,
         NOW,
@@ -396,34 +455,47 @@ fn check_bytes(bytes: &[u8]) -> Option<Result<(), SealError>> {
 
 #[test]
 fn a_seal_survives_the_trip_as_bytes() {
-    assert_eq!(check_bytes(&sealed_bytes()), Some(Ok(())));
+    let bytes = sealed_bytes();
+    assert_eq!(check_bytes(&bytes), Some(Ok(())));
+    let header = package::Header::read(&bytes).unwrap();
+    assert_eq!(header.seal_len(), bytes.len());
+    assert_eq!(header.package_len(), bytes.len() as u64 + 20);
+    assert!(package::approval(&bytes, 2).is_none());
 }
 
 #[test]
-fn a_bundle_of_the_wrong_shape_is_not_read() {
+fn a_seal_of_the_wrong_shape_is_not_read() {
     let good = sealed_bytes();
-    for len in [0, 1, 8, 64, 65, good.len() - 1] {
+    for len in [0, 1, 8, 88, 89, good.len() - 1] {
         assert!(check_bytes(&good[..len]).is_none(), "{len} bytes");
     }
-    let mut long = good.clone();
-    long.push(0);
-    assert!(check_bytes(&long).is_none());
-    for count in [0, 1, 3, 255] {
+    for count in [3, 8, 9, 255] {
         let mut lies = good.clone();
-        lies[64] = count;
+        lies[88] = count;
         assert!(check_bytes(&lies).is_none(), "claims {count} approvals");
     }
-    let mut magic = good;
-    magic[0] ^= 1;
-    assert!(check_bytes(&magic).is_none());
+    for at in 0..8 {
+        let mut magic = good.clone();
+        magic[at] ^= 1;
+        assert!(check_bytes(&magic).is_none());
+    }
+    let f = fixture();
+    let table = Manifest {
+        kind: Kind::Table,
+        ..f.manifest
+    };
+    let mut room = vec![0; package::MAX_SEAL];
+    assert!(package::write_seal(&table, 20, &[], &mut room).is_none());
+    assert!(package::write_seal(&f.manifest, 20, &[], &mut room[..88]).is_none());
 }
 
 #[test]
-fn a_changed_bundle_never_verifies() {
+fn a_changed_seal_never_verifies() {
     let good = sealed_bytes();
-    // One byte in each field: version, table, expiry, hash, seat, both
-    // signatures of the first approval, and the last byte of the second.
-    for at in [8, 16, 24, 32, 65, 66, 130, good.len() - 1] {
+    // One byte in each field: program, interface, version, table, expiry,
+    // hash, seat, both signatures of the first approval, and the last byte
+    // of the second. The image's length isn't signed: its hash is.
+    for at in [8, 24, 32, 40, 48, 56, 89, 90, 154, good.len() - 1] {
         let mut bad = good.clone();
         bad[at] ^= 1;
         assert!(
