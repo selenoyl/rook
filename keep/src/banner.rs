@@ -14,7 +14,7 @@ use core::fmt::{self, Write};
 const CREST: &[u8] = include_bytes!("../assets/crest.bin");
 const CREST_COLS: usize = 22;
 const CREST_ROWS: usize = 11;
-const MOTTO: &str = "Nisi Dominus custodierit civitatem, frustra vigilat qui custodit eam";
+const MOTTO: &str = "Nisi Dominus custodierit civitatem, frustra vigilat qui custodit eam.";
 
 /// Where things go below the header, by row.
 struct Layout {

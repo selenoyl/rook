@@ -6,7 +6,7 @@
 
 **An operating system written from scratch in Rust, security first.**
 
-*Nisi Dominus custodierit civitatem, frustra vigilat qui custodit eam*
+*Nisi Dominus custodierit civitatem, frustra vigilat qui custodit eam.*
 
 [The Keep](docs/keep.md) · [Security](docs/security.md) · [Services](docs/services.md) · [Building and booting](docs/building.md) · [Design](https://claude.ai/artifact/Ddf9ZD5sMHLMDQuUsa73kh)
 
